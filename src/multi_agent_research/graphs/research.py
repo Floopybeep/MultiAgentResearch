@@ -9,6 +9,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
+from .. import selective
 from ..fault_injections import model_visible
 from ..faults.pipeline import PipelineFaultInjector
 from ..runtime import BudgetExceeded, Runtime
@@ -52,6 +53,13 @@ def build_research(
     def finish_node(result):
         # Only explicit oracle events stop a completed node or joined worker batch.
         if (cfg.full_restart and runtime.attempt_number == 1 and runtime.injected_faults):
+            return {**result, "status": "interrupted", "stop_reason": "fault_injected"}
+        # Stop at a tool fault without committing to a restart, so selective recovery can
+        # branch from the interrupted attempt. Narrowed to this fault class: injected_faults
+        # is run-global and also collects other owners' injections.
+        if (cfg.tool_failure.interrupt_on_fault != "never" and runtime.attempt_number == 1
+                and any(f["event_type"] == "tool.failure_injected"
+                        for f in runtime.injected_faults)):
             return {**result, "status": "interrupted", "stop_reason": "fault_injected"}
         return result
 
@@ -142,6 +150,9 @@ def build_research(
                 executable = min(len(delegated), cfg.max_workers_per_batch)
                 dropped = select_dropped(cfg.connection_drop, batch, executable)
                 timed_out = select_dropped(cfg.result_timeout, batch, executable)
+            # Validated once per batch; a None path never touches the filesystem.
+            replay_cache = (None if cfg.tool_failure.replay_cache_path is None
+                            else selective.load_cache(cfg.tool_failure.replay_cache_path))
             delivery_parents = {}
 
             async def dispatch(position: int, index: int, call: dict[str, Any]):
@@ -177,6 +188,7 @@ def build_research(
                                 "Connection to worker lost; assignment was not delivered"
                             )
 
+                    cached_result = None
                     retries = recovery.max_retries if recovery.enabled else 0
                     for attempt in range(retries + 1):
                         try:
@@ -193,10 +205,23 @@ def build_research(
                                 )
                                 delivery_parents[index] = [event]
                                 return value
-                            result = await run_worker(
-                                runtime, agent, args.prompt, checkpointer,
-                                document_id=args.document_id,
-                            )
+                            # Reuse replaces worker execution only: dispatch checks and
+                            # retries still apply, as do delivery faults below.
+                            cached = (None if replay_cache is None else selective.cache_lookup(
+                                replay_cache, args.document_id, runtime.log.redact(args.prompt),
+                            ))
+                            if cached is not None:
+                                result, reused = selective.reuse(cached, agent)
+                                reused_event = runtime.event(
+                                    "worker.reused", agent, reused, [start],
+                                    batch_id=batch, assignment_id=agent,
+                                )
+                                cached_result = (reused_event, result)
+                            else:
+                                result = await run_worker(
+                                    runtime, agent, args.prompt, checkpointer,
+                                    document_id=args.document_id,
+                                )
                             break
                         except (ConnectionError, TimeoutError) as exc:
                             # Retry observed transport failures only when this run's
@@ -244,14 +269,16 @@ def build_research(
                             assignment_id=agent, status="failed", stop_reason="TimeoutError: ",
                         )
                     if recovery.enabled and result.status != "completed":
-                        # The Worker records its own result before delivery; a failed
-                        # delivery of a completed Worker is recovered from that record.
-                        retrieved = finished_result(agent)
+                        # A reused result has no worker.finished event in this run.
+                        # Recover its completed value with the reuse event as provenance.
+                        retrieved = cached_result or finished_result(agent)
                         if retrieved is not None:
                             finished, result = retrieved
                             parents.append(runtime.event(
                                 "result.retrieved", "lead",
-                                {"assignment_id": agent, "worker_finished_event": finished},
+                                {"assignment_id": agent,
+                                 ("worker_reused_event" if cached_result is not None
+                                  else "worker_finished_event"): finished},
                                 list(dict.fromkeys([finished, *parents])),
                                 batch_id=batch, assignment_id=agent,
                             ))
