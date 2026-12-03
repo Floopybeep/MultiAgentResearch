@@ -20,12 +20,14 @@ Usage, from the repository root:
 import argparse
 import asyncio
 import hashlib
+import importlib.util
 import json
 import math
 import os
 import statistics
 import sys
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -37,6 +39,13 @@ from multi_agent_research.runner import _build_clean_restart_config, run_qa
 from multi_agent_research.runtime import Runtime
 from multi_agent_research.selective_strategies import STRATEGIES
 from multi_agent_research.tools.documents import LocalDocument, OracleDocuments
+
+# The reporter's split between a harness/API error and a strategy's own result; eval/
+# is not a package, so load the sibling by path.
+_spec = importlib.util.spec_from_file_location(
+    "phase2_report", Path(__file__).with_name("phase2_report.py"))
+report = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(report)
 
 MODES = ("immediate", "timeout")
 DEFAULT_CONFIG = Path("configs/faults-tool-read-denial.yaml")
@@ -454,7 +463,7 @@ async def sweep(cells, *, base, model, out, basis, corpus_dir, max_spend, force,
     def record(row):
         append_row(rows_path, row)
         rows.append(row)
-        if row.get("error"):
+        if report.harness_error(row):
             summary["failed"].append(
                 f"Q{row['question_id']} {row['mode']} {row.get('strategy', 'source')}: "
                 f"{row['error']}")
@@ -677,7 +686,10 @@ def main(argv=None, *, model=None) -> int:
               f"{args.out / 'rows.jsonl'}; rerun to resume.", file=sys.stderr)
         status = SPEND_ABORT
     rows = read_rows(args.out / "rows.jsonl")
-    failed = [r for r in rows if r.get("error")]
+    failed = [r for r in rows if report.harness_error(r)]
+    # Non-answers are results, counted over current rows so a --force rerun is not doubled.
+    unanswered = Counter(f"{r['strategy']} {r['mode']} {report._ending(r)}"
+                         for r in report.no_answer(report.current(rows)[1]))
     print(f"\nrecorded spend in {args.out}: ${spent(rows):.4f}")
     if summary is not None:
         print(f"this invocation: {summary['source_attempts']} source attempts, "
@@ -685,7 +697,9 @@ def main(argv=None, *, model=None) -> int:
               f"already complete, {summary['not_exercised']} not exercised")
     # Counted over every recorded row, not just this invocation's, so a resumed sweep
     # cannot hide an earlier failure.
-    print(f"FAILED CELLS: {len(failed)}" if failed else "failed cells: 0")
+    print(f"no answer (a strategy result, not a failure): {sum(unanswered.values())}"
+          + "".join(f"\n  {n} {key}" for key, n in sorted(unanswered.items())))
+    print(f"HARNESS/API ERRORS: {len(failed)}" if failed else "harness/API errors: 0")
     for row in failed:
         print(f"  Q{row['question_id']} {row['mode']} {row.get('strategy', 'source')}: "
               f"{row['error']}")

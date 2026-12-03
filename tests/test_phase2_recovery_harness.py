@@ -274,10 +274,29 @@ def test_a_raising_cell_is_recorded_and_the_sweep_continues(tmp_path, monkeypatc
     assert "scripted harness failure" in failed["error"]
     # Every later unit still ran, the rest of Q1 included.
     assert len([r for r in rows(tmp_path) if r["kind"] == "strategy"]) == 2 * len(NAMES)
-    assert "FAILED CELLS: 1" in out
+    assert "HARNESS/API ERRORS: 1" in out
     assert report.main(["--rows", str(tmp_path / "out" / "rows.jsonl"),
                         "--results", str(tmp_path / "results")]) == 0
-    assert "**⚠ Failed cells: 1**" in (tmp_path / "results" / "phase2_recovery.md").read_text()
+    md = (tmp_path / "results" / "phase2_recovery.md").read_text()
+    assert "**⚠ Harness/API errors: 1**" in md
+
+
+
+def test_worker_retry_without_an_answer_is_a_result_not_a_failed_cell(tmp_path, capsys):
+    # As in the real timeout sweep: the resumed Worker's denied reads (0.05s each) outlive
+    # worker_timeout_seconds before its 3-turn cap (0.15s), so worker_retry ends
+    # failed/TimeoutError with the error recorded and no answer.
+    args = [*fixture(tmp_path, questions=("1",), worker_timeout_seconds=0.12),
+            "--modes", "timeout"]
+    assert execute(args, ScriptedModel()) == 0
+    out = capsys.readouterr().out
+    [retry] = [r for r in rows(tmp_path) if r.get("strategy") == "worker_retry"]
+    assert (retry["status"], retry["error"], retry.get("answer")) == (
+        "failed", "TimeoutError: ", None)
+    assert ("no answer (a strategy result, not a failure): 1\n"
+            "  1 worker_retry timeout failed/TimeoutError") in out
+    assert "harness/API errors: 0" in out
+    assert "HARNESS/API ERRORS" not in out
 
 
 # H7
@@ -325,6 +344,11 @@ RECOVERY = {"1": {"no_recovery": (0, 0), "full_restart": (1350, 900),
             "2": {"no_recovery": (0, 0), "full_restart": (3000, 1500),
                   "batch_replay": (1000, 700), "batch_replay_cached": (1000, 300),
                   "worker_recovery": (500, 100), "worker_retry": (600, 100)}}
+# Worker retry ends without an answer, once on the turn cap and once on the Worker
+# timeout; both are results whose tokens and seconds the table must report.
+EXTRA = {("1", "worker_retry"): {"seconds": 180.0},
+         ("2", "worker_retry"): {"seconds": 180.0, "status": "failed", "stop_reason": None,
+                                 "error": "TimeoutError: "}}
 
 
 def test_reporter_turns_fixed_rows_into_the_expected_tables(tmp_path):
@@ -337,14 +361,15 @@ def test_reporter_turns_fixed_rows_into_the_expected_tables(tmp_path):
         _strategy_row("1", "full_restart", 99999, 0, source_id="q1-immediate-s1"),
         {**source, "question_id": "1", "source_id": "q1-immediate-s2"},
         {**source, "question_id": "2", "source_id": "q2-immediate-s1"},
-        *(_strategy_row(q, n, *RECOVERY[q][n]) for q in ("1", "2") for n in NAMES),
+        *(_strategy_row(q, n, *RECOVERY[q][n], **EXTRA.get((q, n), {}))
+          for q in ("1", "2") for n in NAMES),
     ]
     out = tmp_path / "out"
     out.mkdir()
     (out / "rows.jsonl").write_text("".join(json.dumps(r) + "\n" for r in fixture_rows))
     (out / "meta.json").write_text(json.dumps({
         "config_hash": "ab" * 32, "created_at": "2026-12-02T00:00:00+00:00",
-        "config": {"always_verify": False, "tool_failure": {
+        "config": {"always_verify": False, "worker_timeout_seconds": 180.0, "tool_failure": {
             "persistent": True, "max_failures": None, "interrupt_on_fault": "batch"}},
         "models": {"lead": {"model": "scripted", "input_cost_per_million": 0.15,
                             "cached_input_cost_per_million": 0.03,
@@ -375,17 +400,31 @@ def test_reporter_turns_fixed_rows_into_the_expected_tables(tmp_path):
         "| 1.0 / 2.0 / 0.0 | 2.0 | 0 |",
         "| Immediate denial | Worker recovery | 2/2 | 2/0/0/0 | 400 (400) | 100 "
         "| 1.0 / 2.0 / 0.0 | 2.0 | 0 |",
+        # Both retry rows measured, the failed/TimeoutError one included.
         "| Immediate denial | Worker retry | n/a | n/a | 500 (500) | 100 "
-        "| 1.0 / 2.0 / 0.0 | 2.0 | 0 |",
+        "| 1.0 / 2.0 / 0.0 | 180.0 | 0 |",
         # Means 400 < 725 < 1025 < 2175 hold; Q2 ties cached and full batch replay at 1000.
         "- Immediate denial: held on means (worker recovery 400, cached batch replay 725, "
-        "batch replay 1.0k, full restart 2.2k); strict on 1/2 questions.",
+        "batch replay 1.0k, full restart 2.2k); strict on 1/2 questions. Pairwise per "
+        "question: worker recovery < cached batch replay 2/2; cached batch replay < batch "
+        "replay 1/2 (not Q2); batch replay < full restart 2/2.",
+        "- In every per-question reversal, the strategy expected to be cheaper redid no more "
+        "source work (redundant tokens) than the other, so the reversal is in the "
+        "path-dependent part of recovery tokens.",
         "- Immediate denial: worker recovery spends the fewest recovery tokens "
         "(400 mean, 82% below full restart).",
         "- Immediate denial: every answering strategy graded 2/2 correct; correctness is the "
         "guardrail here, not the dependent variable.",
-        "- Immediate denial: worker retry completed 0/2 (ended budget_exhausted/worker_turn_limit).",
-        "**Failed cells: 0.**",
+        "- Immediate denial: worker retry completed 0/2 "
+        "(ended budget_exhausted/worker_turn_limit, failed/TimeoutError).",
+        "- Immediate denial: worker retry spends 180.0s per question on average, the full "
+        "`worker_timeout_seconds: 180` wait, and answers 0/2, against worker recovery's 2.0s "
+        "and 2/2 correct.",
+        "Strategy runs that ended without an answer: 2 (worker retry, immediate: "
+        "1 budget_exhausted/worker_turn_limit, 1 failed/TimeoutError). All are worker retry, "
+        "which ends at the Workers and never reaches a Lead answer. These are results, "
+        "measured in the table; no recovery, unanswered by construction, is not counted.",
+        "**Harness/API errors: 0.**",
     ]:
         assert line in md.splitlines(), line
     assert "Redundant tokens: source-attempt work that is discarded and redone" in md
@@ -393,6 +432,11 @@ def test_reporter_turns_fixed_rows_into_the_expected_tables(tmp_path):
     assert "Endpoint reported: scripted-v1." in md
     for limitation in report.LIMITATIONS:
         assert f"- {limitation}" in md
+    # An endpoint error folded into a branch's "failed" is the harness's, not the strategy's.
+    assert report.harness_error({"kind": "strategy", "status": "failed",
+                                 "error": "RateLimitError: 429"})
+    assert not report.harness_error({"kind": "strategy", "status": "failed",
+                                     "error": "TimeoutError: "})
 
 
 # H9
