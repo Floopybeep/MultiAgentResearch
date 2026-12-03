@@ -21,16 +21,21 @@ always empty and any metric reading it measures nothing.
 import argparse
 import json
 import re
+import sys
 from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 from statistics import median
-import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling modules
 from fault_analysis import (  # noqa: E402
-    Attempt, DENIAL_TALK, PARAMETRIC_TALK, acknowledges_denial, control_table,
-    is_denial_error, read_cells,
+    DENIAL_TALK,
+    PARAMETRIC_TALK,
+    Attempt,
+    acknowledges_denial,
+    control_table,
+    is_denial_error,
+    read_cells,
 )
 from title_leak import leaks
 
@@ -1179,13 +1184,13 @@ def render(heading, title, rows, header, notes, spend, rep1=None, rep1_source=""
              f"Incomplete: {[(r['question_id'], r['document_id']) for r in incomplete]}."), ""]
 
     o += ["## 11. Spend and anomalies", "",
-          f"| metric | value |", "|---|---|",
+          "| metric | value |", "|---|---|",
           f"| tier total | ${spend['total_cost']:.4f} |",
           f"| tier tokens | {spend['total_tokens']:,} |",
           f"| realized $/M | ${spend['per_million']:.3f} |",
           f"| projection | {spend['projection']} |",
           f"| deviation from projection | {spend['deviation']} |",
-          f"| §5 reference $/M | $0.148 |", ""]
+          "| §5 reference $/M | $0.148 |", ""]
     anomalies = []
     not_fired = [(r["question_id"], r["document_id"]) for r in rows if r["failures_injected"] == 0]
     if not_fired:

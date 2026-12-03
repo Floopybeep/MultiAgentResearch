@@ -68,6 +68,8 @@ Compare each arm against the clean control, never against each other.
 | `fault_analysis.py` | §5 dependency sweep → `fault_propagation_report.json` |
 | `tier_report.py` | per-tier Phase 1 report → `reports/` |
 | `audit_control_config.py` | is the clean control config-matched by record? → `control_config_audit.json` |
+| `phase2_recovery.py` | Phase 2 sweep: six recovery strategies per (question, mode) cell, one shared source attempt; dry run unless `--execute --max-spend` |
+| `phase2_report.py` | Phase 2 rows → `results/phase2_recovery.{csv,md}`; no model calls |
 | `targets_section6.tsv`, `targets_tier3_variance.tsv`, `targets_tier4.tsv` | per-tier targets |
 | `prereg_sweep.json` | NOT_EXERCISED prediction, recorded before §5 ran |
 
