@@ -13,6 +13,7 @@ from uuid import uuid4
 from langchain_core.messages import messages_to_dict
 
 from . import prompts
+from .faults.manager import FaultManager
 from .observability.events import EventLogger
 from .observability.usage import Usage
 from .storage.artifacts import ArtifactStore
@@ -71,6 +72,8 @@ class Runtime:
         self.usage_by_role = {role: Usage() for role in ("lead", "worker", "judge", "verifier")}
         self.usage.by_role = self.usage_by_role
         self.observed = {}
+        self.faults = FaultManager(self)
+        self.replay_cache_batch = None  # automatic recovery scopes reuse to its rollback batch
         from .recovery import RecoveryPoints
         self.recovery = RecoveryPoints(self)
         self.db.record("execution_status", "running")
@@ -245,6 +248,8 @@ class Runtime:
             "document_injection_count": self.document_injection_count,
             "injected_faults": self.injected_faults, "observed": self.observed,
             "model_inputs": self.model_inputs, "verifications": self.verifications,
+            "managed_faults": self.faults.snapshot_state(),
+            "replay_cache_batch": self.replay_cache_batch,
             "tool_failures": {
                 "failures": failure.failures, "denied": sorted(failure.denied),
                 "attempts": [[*key, count] for key, count in failure.attempts.items()],
@@ -260,6 +265,8 @@ class Runtime:
             "verifications",
         ):
             setattr(self, name, snapshot[name])
+        self.faults.restore_state(snapshot.get("managed_faults", {}))
+        self.replay_cache_batch = snapshot.get("replay_cache_batch")
         failure = snapshot["tool_failures"]
         self.tool_failure_state = tool_failures.ToolFailureState(
             failures=failure["failures"], denied={tuple(key) for key in failure["denied"]},
@@ -325,7 +332,10 @@ class Runtime:
         # this raise is the guarantee that a denied page is never returned.
         raise tool_failures.ToolUnavailableError(tool_failures.UNAVAILABLE_MESSAGE)
 
-    async def read_document(
+    async def read_document(self, document_id: str, offset: int, *, agent: str = "worker"):
+        return await self.faults.read_document(document_id, offset, agent)
+
+    async def _read_document_legacy(
         self, document_id: str, offset: int, *, agent: str = "worker",
     ) -> dict[str, Any]:
         """Read a page, unless a configured accidental fault denies it.

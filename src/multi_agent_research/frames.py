@@ -58,8 +58,12 @@ def select_examples(examples: list[FramesExample], size=10, seed=42, question_id
 
 
 def prepare_documents(example: FramesExample, corpus_dir, document_index):
+    return _prepare_document_ids(example.document_ids, corpus_dir, document_index)
+
+
+def _prepare_document_ids(document_ids, corpus_dir, document_index):
     documents = []
-    for key in example.document_ids:
+    for key in document_ids:
         entry = document_index[key]
         documents.append(LocalDocument(
             document_id=key, title=entry["title"], url=entry["url"],

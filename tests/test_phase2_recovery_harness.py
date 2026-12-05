@@ -32,8 +32,9 @@ def _load(name, path):
 harness = _load("phase2_recovery", "eval/tool_faults/phase2_recovery.py")
 report = _load("phase2_report", "eval/tool_faults/phase2_report.py")
 
-NAMES = ["no_recovery", "full_restart", "batch_replay", "batch_replay_cached",
+LEGACY_NAMES = ["no_recovery", "full_restart", "batch_replay", "batch_replay_cached",
          "worker_recovery", "worker_retry"]
+NAMES = [*LEGACY_NAMES, "selective_recovery"]
 USAGE = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
 
 
@@ -182,7 +183,7 @@ def test_dry_run_is_the_default_and_makes_no_calls(tmp_path, capsys, monkeypatch
     out = capsys.readouterr().out
     assert sum(model.calls.values()) == 0
     assert "DRY RUN (no model calls)" in out
-    # 3 questions x 2 modes x 6 strategies, sharing one source attempt per cell.
+    # 3 questions x 2 modes x 7 strategies, sharing one source attempt per cell.
     assert "cells (question x mode): 6" in out
     assert f"rows (question x mode x strategy): {3 * 2 * len(NAMES)}" in out
     assert "estimated still to spend: $" in out
@@ -233,9 +234,10 @@ def test_resume_skips_exactly_the_recorded_units(tmp_path, monkeypatch):
     calls["strategies"].clear()
     model = ScriptedModel()
     assert execute(args, model) == 0
-    # Only Q2's three unfinished strategies ran: nothing recorded was paid for again.
+    # Only Q2's four unfinished strategies ran: nothing recorded was paid for again.
     assert [(q, n) for q, n, _ in calls["strategies"]] == [
-        ("2", "batch_replay_cached"), ("2", "worker_recovery"), ("2", "worker_retry")]
+        ("2", "batch_replay_cached"), ("2", "worker_recovery"), ("2", "worker_retry"),
+        ("2", "selective_recovery")]
     assert model.lead_calls[question_text("1")] == 0
     recorded = [(r["question_id"], r["strategy"]) for r in rows(tmp_path)
                 if r["kind"] == "strategy"]
@@ -257,7 +259,7 @@ def test_force_reruns_a_completed_cell(tmp_path, monkeypatch):
     sources = [r["source_id"] for r in rows(tmp_path) if r["kind"] == "source"]
     assert sources[:-1] == first and sources[-1] not in first
     assert sorted(n for _, n, _ in calls["strategies"]) == sorted(NAMES)
-    # The report reads only the rerun; the first source's six rows are superseded.
+    # The report reads only the rerun; the first source's seven rows are superseded.
     _, current_rows = report.current(rows(tmp_path))
     assert {r["source_id"] for r in current_rows} == {sources[-1]}
 
@@ -283,10 +285,12 @@ def test_a_raising_cell_is_recorded_and_the_sweep_continues(tmp_path, monkeypatc
 
 
 def test_worker_retry_without_an_answer_is_a_result_not_a_failed_cell(tmp_path, capsys):
-    # As in the real timeout sweep: the resumed Worker's denied reads (0.05s each) outlive
-    # worker_timeout_seconds before its 3-turn cap (0.15s), so worker_retry ends
+    # As in the real timeout sweep: denied reads (1s each) outlive the 1.5s worker
+    # deadline before its 3-turn cap. Leave enough time for checkpoint I/O so the
+    # source actually reaches its first denial, unlike the old 0.12s deadline. Retry ends
     # failed/TimeoutError with the error recorded and no answer.
-    args = [*fixture(tmp_path, questions=("1",), worker_timeout_seconds=0.12),
+    args = [*fixture(tmp_path, questions=("1",), worker_timeout_seconds=1.5,
+                     call_timeout_seconds=1.0),
             "--modes", "timeout"]
     assert execute(args, ScriptedModel()) == 0
     out = capsys.readouterr().out
@@ -300,7 +304,7 @@ def test_worker_retry_without_an_answer_is_a_result_not_a_failed_cell(tmp_path, 
 
 
 # H7
-def test_one_source_attempt_serves_all_six_strategies(tmp_path, monkeypatch):
+def test_one_source_attempt_serves_all_seven_strategies(tmp_path, monkeypatch):
     args = [*fixture(tmp_path, questions=("1",)), "--modes", "immediate"]
     calls = spy(monkeypatch)
     model = ScriptedModel()
@@ -311,8 +315,8 @@ def test_one_source_attempt_serves_all_six_strategies(tmp_path, monkeypatch):
     [source] = [r for r in rows(tmp_path) if r["kind"] == "source"]
     assert {r["source_id"] for r in rows(tmp_path)} == {source["source_id"]}
     # Lead calls: plan + delegate in the one source attempt; full_restart replays all
-    # three; each batch replay and worker_recovery only the reassessment; worker_retry none.
-    assert model.lead_calls[question_text("1")] == 2 + 3 + 1 + 1 + 1
+    # three; each batch replay, worker_recovery and selective_recovery only reassess; retry none.
+    assert model.lead_calls[question_text("1")] == 2 + 3 + 1 + 1 + 1 + 1
 
 
 # H8
@@ -362,7 +366,7 @@ def test_reporter_turns_fixed_rows_into_the_expected_tables(tmp_path):
         {**source, "question_id": "1", "source_id": "q1-immediate-s2"},
         {**source, "question_id": "2", "source_id": "q2-immediate-s1"},
         *(_strategy_row(q, n, *RECOVERY[q][n], **EXTRA.get((q, n), {}))
-          for q in ("1", "2") for n in NAMES),
+          for q in ("1", "2") for n in LEGACY_NAMES),
     ]
     out = tmp_path / "out"
     out.mkdir()
@@ -382,7 +386,7 @@ def test_reporter_turns_fixed_rows_into_the_expected_tables(tmp_path):
         (tmp_path / "results" / "phase2_recovery.csv").read_text())))
     assert list(table[0]) == list(report.CSV_FIELDS)
     assert [(r["question_id"], r["strategy"]) for r in table] == [
-        (q, n) for q in ("1", "2") for n in NAMES]
+        (q, n) for q in ("1", "2") for n in LEGACY_NAMES]
     assert "99999" not in (tmp_path / "results" / "phase2_recovery.csv").read_text()
     restart = table[1]
     assert (restart["tokens_recovery"], restart["redundant_tokens"], restart["source_id"],
@@ -427,6 +431,7 @@ def test_reporter_turns_fixed_rows_into_the_expected_tables(tmp_path):
         "**Harness/API errors: 0.**",
     ]:
         assert line in md.splitlines(), line
+    assert "PR15 selective replay 2" in md
     assert "Redundant tokens: source-attempt work that is discarded and redone" in md
     assert "Recovery tokens = re-execution of the redundant work + forward work" in md
     assert "Endpoint reported: scripted-v1." in md
@@ -461,3 +466,104 @@ def test_emitted_config_never_verifies_and_interrupts_at_the_batch(tmp_path):
         source["attempt_dir"], selective.record(source["attempt_dir"], "run")["run_id"])
         if e["event_type"] in INJECTION_EVENTS}
     assert injected == {"tool.failure_injected"}
+
+
+def test_source_disables_pr15_automatic_recovery_and_distractors(tmp_path):
+    args = [*fixture(tmp_path, questions=("1",),
+                     selective_recovery={"enabled": True, "detect_after": 2},
+                     distractors={"enabled": True}), "--modes", "immediate"]
+    assert execute(args, ScriptedModel()) == 0
+    recorded = rows(tmp_path)
+    source = next(r for r in recorded if r["kind"] == "source")
+    assert source["outcome"] == "interrupted"
+    assert source["attempt_dir"].endswith("attempt-1")
+    config = selective.record(source["attempt_dir"], "config")
+    assert not config["selective_recovery"]["enabled"]
+    assert not config["distractors"]["enabled"]
+    branch = next(r for r in recorded if r.get("strategy") == "selective_recovery")
+    assert branch["status"] == "completed" and branch["correct"]
+    assert (branch["workers_executed"], branch["workers_reused"]) == (1, 2)
+    directory = Path(branch["branch_dirs"][0])
+    result = json.loads((directory / "run.json").read_text())
+    assert result["state_reset"]["initial_model_calls"] == 0
+    assert result["strategy"] == "selective-recovery" and not result["faults_enabled"]
+    events = selective.own_events(directory, result["run_id"])
+    tokens = sum(json.loads((directory / "artifacts" / f"{e['payload_ref']}.json").read_text())
+                 ["usage_metadata"]["total_tokens"]
+                 for e in events if e["event_type"] == "model.response")
+    assert branch["tokens_recovery"] == branch["branch_tokens"] == tokens
+    assert branch["cost_usd"] == pytest.approx((tokens + branch["judge_tokens"]) * 100 / 1e6)
+    assert not any(e["event_type"] in INJECTION_EVENTS for e in events)
+
+
+@pytest.mark.parametrize("tail", [b'{"kind":', b'{"text":"\xe2', b'{"kind":"last"}', b''])
+def test_append_repairs_incomplete_tail_without_losing_next_result(tmp_path, tail):
+    path = tmp_path / "rows.jsonl"
+    path.write_bytes(b'{"kind":"source"}\n' + tail)
+    harness.append_row(path, {"kind": "strategy"})
+    harness.append_row(path, {"kind": "next"})
+    expected = [{"kind": "source"}]
+    if tail == b'{"kind":"last"}':
+        expected.append({"kind": "last"})
+    expected += [{"kind": "strategy"}, {"kind": "next"}]
+    assert harness.read_rows(path) == report.read_rows(path) == expected
+
+
+def test_append_refuses_interior_corruption(tmp_path):
+    path = tmp_path / "rows.jsonl"
+    original = b'{broken\n{"kind":"valid"}\n'
+    path.write_bytes(original)
+    with pytest.raises(json.JSONDecodeError):
+        harness.append_row(path, {"kind": "new"})
+    assert path.read_bytes() == original
+
+
+def test_legacy_config_hash_and_seven_branch_resume(tmp_path, monkeypatch):
+    import hashlib
+
+    from multi_agent_research import prompts
+    args = [*fixture(tmp_path, questions=("1",)), "--modes", "immediate"]
+    base = RunConfig.load(tmp_path / "config.yaml")
+    config = harness.cell_config(base, "immediate", "q1doc2", tmp_path / "out")
+    old = config.model_dump(mode="json")
+    old.pop("output_dir")
+    for key in ("mode", "document_ids"):
+        old["tool_failure"].pop(key)
+    for key in ("selective_recovery", "distractors", "document_truncation", "document_misrouting"):
+        old.pop(key)
+    old["worker_budget_faults"].pop("turn_budget")
+    digest = hashlib.sha256(json.dumps({"config": old, "prompts": prompts.hashes(config)},
+                                      sort_keys=True).encode()).hexdigest()
+    assert harness.config_hash(config) == digest
+    with monkeypatch.context() as patch:
+        patch.setattr(harness, "STRATEGIES", harness.LEGACY_STRATEGIES)
+        assert execute(args, ScriptedModel()) == 0
+    previous = rows(tmp_path)
+    source = next(r for r in previous if r["kind"] == "source")
+    source["redundant_tokens"].pop("selective_recovery")  # old recorded schema
+    path = tmp_path / "out" / "rows.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in previous))
+    calls = spy(monkeypatch)
+    assert execute(args, ScriptedModel()) == 0
+    assert calls["run_qa"] == []
+    assert [(q, n) for q, n, _ in calls["strategies"]] == [("1", "selective_recovery")]
+    current = rows(tmp_path)
+    assert len(current) == len(previous) + 1
+    assert current[-1]["source_id"] == source["source_id"]
+    assert json.loads((tmp_path / "out" / "meta.json").read_text())["strategies"] == NAMES
+    # A real setting change is still rejected, even though disabled defaults migrate.
+    base.max_worker_turns += 1
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(base.model_dump(mode="json")))
+    with pytest.raises(ValueError, match="use a new --out"):
+        execute(args, ScriptedModel())
+
+
+def test_report_includes_selective_replay_without_inventing_historical_measurements():
+    legacy = [_strategy_row("1", n, *RECOVERY["1"][n]) for n in LEGACY_NAMES]
+    assert not any("PR15 selective replay" in line for line in report.table(legacy))
+    new = _strategy_row("1", "selective_recovery", 200, 100,
+                        status="completed", grade_bucket="correct", correct=True)
+    table = "\n".join(report.table([*legacy, new]))
+    assert "| Immediate denial | PR15 selective replay | 1/1 |" in table
+    assert any("pr15 selective replay spends the fewest" in line
+               for line in report.findings([*legacy, new], report.ordering(legacy)))

@@ -445,3 +445,34 @@ frequencies and result aggregation rules.
 
 
 Pipeline fault controls and audit semantics are documented in [configs/README.md](configs/README.md#pipeline-fault-injection). Faults are disabled by default.
+
+
+### Optional PR15 experiments
+
+Existing YAML fault sections, strategy flags, trace event types and manual recovery APIs
+remain supported. `configs/baseline.yaml` keeps every PR15 addition disabled; each new
+field has an inline `added via PR15` explanation. `configs/fault_test.yaml` enables
+truncation with automatic selective recovery; `configs/multi_faults_test.yaml` also
+enables document misrouting. Model settings are unchanged.
+
+The fault manager delegates existing faults to their original implementations. New
+`document_misrouting`, `document_truncation`, and `worker_budget_faults.turn_budget`
+sections opt into new experiments. Document denial happens before corruption; the new
+misrouting and truncation transforms operate in that order on successful reads. Existing
+prompt injection remains ahead of those transforms, so a later corruption can replace
+its text. Fault combinations should be interpreted in that explicit order.
+
+`selective_recovery.enabled` enables one automatic clean replay from the earliest
+faulted batch. It uses recorded injection events (oracle detection, not an agent's
+independent diagnosis). `detect_after` delays interruption by additional joined batches,
+with answer submission ending the delay. Healthy completed results from the rollback
+batch are reused; later batches rerun. A fault without worker attribution falls back to
+the first Lead checkpoint. This strategy is separate from full restart, always verify,
+and online delegation recovery; select only one. Each automatic attempt has fresh token
+usage; the final result sums both attempts. Existing manual replay accounting is unchanged.
+
+`distractors.enabled` optionally expands each question's catalog with similar articles
+from the existing corpus, selected using a per-invocation TF-IDF index. It retains all
+oracle documents and canonical corpus IDs, excludes duplicate distractors, and shuffles
+the catalog deterministically. This is a controlled distractor experiment using oracle
+neighbors, not question-based RAG. No gold answer enters the index or agent context.

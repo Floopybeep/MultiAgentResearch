@@ -11,12 +11,13 @@ from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from . import prompts
+from . import automatic_recovery, prompts, selective
 from .config import RunConfig
 from .grading import grade_answer
 from .graphs.research import build_research
 from .models.adapter import ModelAdapter
 from .observability.usage import sum_usage
+from .recovery import open_branch
 from .runtime import Runtime
 from .storage.checkpoints import checkpoint_store
 from .tools.documents import OracleDocuments
@@ -29,8 +30,10 @@ def _build_clean_restart_config(base_config: RunConfig) -> RunConfig:
     clean = base_config.model_copy(deep=True)
     for name in (
         "document_injection", "pipeline_fault", "connection_drop", "result_timeout", "tool_failure",
+        "document_truncation", "document_misrouting",
     ):
         getattr(clean, name).enabled = False
+    clean.worker_budget_faults.turn_budget.enabled = False
     clean.worker_budget_faults.generation_budget.enabled = False
     clean.worker_budget_faults.tool_call_budget.enabled = False
     return clean
@@ -39,6 +42,7 @@ def _build_clean_restart_config(base_config: RunConfig) -> RunConfig:
 async def _run_attempt(
     runtime: Runtime, question: str, reference_answer: str | None,
     metadata: dict[str, Any] | None, attempt_number: int, previous_run_id: str | None,
+    point: dict | None = None,
 ) -> dict[str, Any]:
     config = runtime.config
     started = time.monotonic()
@@ -78,10 +82,18 @@ async def _run_attempt(
             ],
             "results": {}, "batches": 0, "turns": 0,
         }
+        graph = build_research(runtime, saver)
+        if point is not None:
+            invocation_config = point["graph_config"]
+            restored = await graph.aget_state(invocation_config)
+            if not restored.next:
+                raise ValueError("Recovery point has no pending operation")
+            initial_state = restored.values
         reset_audit = {
             "previous_run_id": previous_run_id,
             "previous_runtime_closed": previous_run_id is not None,
-            "thread_id": runtime.run_id, "checkpointer_type": type(saver).__name__,
+            "thread_id": invocation_config["configurable"]["thread_id"],
+            "checkpointer_type": type(saver).__name__,
             "empty_checkpointer": await saver.aget_tuple(invocation_config) is None,
             "initial_plan_ref": runtime.memory.ref,
             "initial_message_count": len(initial_state["messages"]),
@@ -99,12 +111,11 @@ async def _run_attempt(
             "faults_enabled": runtime.faults_enabled,
         }
         runtime.event("attempt.started", "system", reset_audit)
-        graph = build_research(runtime, saver)
         try:
             # Fault events never cancel calls. The graph stops at a completed node/batch.
             # Ordinary configured deadlines still apply and produce native failures.
             state = await asyncio.wait_for(
-                graph.ainvoke(initial_state, invocation_config, durability="sync"),
+                graph.ainvoke(None if point else initial_state, invocation_config, durability="sync"),
                 config.run_timeout_seconds,
             )
         except TimeoutError:
@@ -119,7 +130,9 @@ async def _run_attempt(
                 "reason": "fault_injected", "injected_faults": runtime.injected_faults.copy(),
                 "active_calls_cancelled": False,
             }, [ids[-1] for ids in runtime.observed.values() if ids])
-        snapshot = await graph.aget_state(invocation_config)
+        snapshot = await graph.aget_state({"configurable": {
+            "thread_id": invocation_config["configurable"]["thread_id"],
+        }})
         if snapshot.values:
             state = {**snapshot.values, **state}
         checkpoint_id = (
@@ -132,7 +145,8 @@ async def _run_attempt(
         "answer": state.get("answer"), "stop_reason": state.get("stop_reason"),
     }, [ids[-1] for ids in runtime.observed.values() if ids])
     grade = None
-    will_restart = config.full_restart and attempt_number == 1 and bool(runtime.injected_faults)
+    will_restart = (config.full_restart or config.selective_recovery.enabled) and (
+        attempt_number == 1 and bool(runtime.injected_faults))
     if reference_answer is not None and not will_restart:
         if state.get("answer"):
             grade = await grade_answer(runtime, question, reference_answer, state["answer"])
@@ -160,6 +174,7 @@ async def _run_attempt(
         usage_by_role={k: v.as_dict() for k, v in runtime.usage_by_role.items()},
         solve_duration_seconds=solve_seconds, duration_seconds=elapsed, elapsed_seconds=elapsed,
         checkpoint_id=checkpoint_id,
+        recovered_from=point["recovery_point_id"] if point else None,
     )
     if state.get("answer"):
         path = runtime.root / "answer.txt"
@@ -169,6 +184,63 @@ async def _run_attempt(
         json.dumps(runtime.log.redact(snapshots), indent=2), encoding="utf-8"
     )
     return runtime.log.redact(result)
+
+
+def _open_selective_branch(source, rollback, *, model, output_dir=None):
+    """Shared setup for automatic recovery and evaluation of a stopped source."""
+    source = Path(source).resolve()
+    cache_dir = Path(output_dir).parent if output_dir else source.parent
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_path = cache_dir / f"{selective.record(source, 'run')['run_id']}-selective-cache.json"
+    selective.write_cache(cache_path, rollback[1])
+    runtime, point, _ = open_branch(
+        source, rollback[0], model=model, disable_faults=True,
+        replay_cache_path=str(cache_path), output_dir=output_dir,
+    )
+    if rollback[1]:
+        runtime.replay_cache_batch = int(
+            automatic_recovery.WORKER.fullmatch(next(iter(rollback[1])))[1])
+    # Keep causal history; count only this new attempt's work.
+    runtime.injected_faults = []
+    runtime.document_injection_count = 0
+    return runtime, point
+
+
+async def resume_selective(run_dir, *, model, output_dir):
+    """Evaluate PR15's clean replay from a shared stopped, fault-interrupted source.
+
+    Uses the same selector, cache scoping and attempt executor as run_qa. It measures
+    recovery after detection, not detection latency. Usage is fresh, unlike recover().
+    Grading is left to the caller, so recovery tokens exclude evaluation costs.
+    """
+    if model is None:
+        raise ValueError("Pass an explicit model")
+    source = Path(run_dir).resolve()
+    previous = selective.record(source, "run")
+    if previous["status"] != "interrupted" or previous["stop_reason"] != "fault_injected":
+        raise ValueError("Selective replay requires a fault-interrupted source")
+    runtime, point = _open_selective_branch(
+        source, automatic_recovery.plan(source), model=model, output_dir=output_dir,
+    )
+    try:
+        runtime.config.full_restart = runtime.config.always_verify = False
+        runtime.config.delegation_recovery.enabled = False
+        runtime.config.selective_recovery.enabled = True
+        runtime.config.selective_recovery.detect_after = 0
+        runtime.db.record("config", runtime.config.model_dump(mode="json"))
+        runtime.attempt_number = 2
+        runtime.faults_enabled = False
+        result = await _run_attempt(runtime, previous["question"], None,
+                                    previous.get("metadata"), 2, previous["run_id"], point)
+        result.update(scope=point["graph"], usage_is_incremental=True,
+                      error=result["stop_reason"] if result["status"] == "failed" else None)
+        runtime.event("run.finished", "system", result)
+        runtime.db.record("run", result)
+        for name in ("run.json", "recovery.json"):
+            (runtime.root / name).write_text(json.dumps(result, indent=2), encoding="utf-8")
+        return result
+    finally:
+        runtime.close()
 
 
 async def run_qa(
@@ -182,28 +254,40 @@ async def run_qa(
     base_config = config.model_copy(deep=True)
     clean_config = _build_clean_restart_config(base_config)
     attempts = []
+    rollback = None
     wall_started = time.monotonic()
     for number in (1, 2):
         attempt_config = (base_config if number == 1 else clean_config).model_copy(deep=True)
-        # Reuse only immutable inputs and the stateless transport, never graph state.
-        runtime = Runtime(
-            attempt_config, model, deepcopy(documents),
-            root=question_root / f"attempt-{number}" if question_root else None,
-            viewer_root=config.output_dir if question_root else None,
-            budget_question_key=str((metadata or {}).get("question_id", question)),
-        )
+        point = None
+        if rollback is None:
+            # Existing full restart retains its fresh runtime and checkpoint store.
+            runtime = Runtime(
+                attempt_config, model, deepcopy(documents),
+                root=question_root / f"attempt-{number}" if question_root else None,
+                viewer_root=config.output_dir if question_root else None,
+                budget_question_key=str((metadata or {}).get("question_id", question)),
+            )
+        else:
+            source = Path(attempts[0]["output_dir"])
+            runtime, point = _open_selective_branch(
+                source, rollback, model=model,
+                output_dir=question_root / "attempt-2" if question_root else None,
+            )
         runtime.attempt_number = number
         runtime.faults_enabled = number == 1
         previous_run_id = attempts[-1]["run_id"] if attempts else None
         logger.info("Attempt %d: starting (strategy=%s).", number, config.strategy)
         try:
             attempt = await _run_attempt(
-                runtime, question, reference_answer, metadata, number, previous_run_id,
+                runtime, question, reference_answer, metadata, number, previous_run_id, point,
             )
             attempts.append(attempt)
             runtime.event("attempt.finished", "system", attempt,
                           [ids[-1] for ids in runtime.observed.values() if ids])
-            should_restart = base_config.full_restart and number == 1 and attempt["fault_injected"]
+            should_restart = (base_config.full_restart or base_config.selective_recovery.enabled) \
+                and number == 1 and attempt["fault_injected"]
+            if should_restart and base_config.selective_recovery.enabled:
+                rollback = automatic_recovery.rollback(runtime)
             restarted = number == 2
             result = dict(attempt)
             # TODO: Derive propagation/adoption and wasted-work metrics from paired traces.

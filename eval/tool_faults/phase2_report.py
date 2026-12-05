@@ -19,13 +19,15 @@ from pathlib import Path
 DEFAULT_ROWS = Path("runs/phase2-tool-recovery/rows.jsonl")
 DEFAULT_RESULTS = Path("eval/tool_faults/results")
 STRATEGIES = ("no_recovery", "full_restart", "batch_replay", "batch_replay_cached",
-              "worker_recovery", "worker_retry")
+              "worker_recovery", "worker_retry", "selective_recovery")
 LABELS = {"no_recovery": "No recovery", "full_restart": "Full restart",
           "batch_replay": "Batch replay", "batch_replay_cached": "Cached batch replay",
-          "worker_recovery": "Worker recovery", "worker_retry": "Worker retry"}
+          "worker_recovery": "Worker recovery", "worker_retry": "Worker retry",
+          "selective_recovery": "PR15 selective replay"}
 FAULTS = {"immediate": "Immediate denial", "timeout": "Timeout denial"}
 # The scripted-fixture ordering the real sweep tests, cheapest first.
 ORDER = ("worker_recovery", "batch_replay_cached", "batch_replay", "full_restart")
+ANSWERING = (*ORDER, "selective_recovery")
 BUCKETS = ("correct", "incorrect", "execution_failed", "ungradeable")
 CSV_FIELDS = (
     "question_id", "mode", "strategy", "document_id", "source_id", "status", "stop_reason",
@@ -226,7 +228,7 @@ def findings(rows, claims, worker_timeout=None) -> list[str]:
         if not measured:
             continue
         restart = [r["tokens_recovery"] for r in measured if r["strategy"] == "full_restart"]
-        means = {name: statistics.fmean(v) for name in ORDER
+        means = {name: statistics.fmean(v) for name in ANSWERING
                  if (v := [r["tokens_recovery"] for r in measured if r["strategy"] == name])}
         if means and restart:
             cheapest = min(means, key=means.get)
@@ -234,9 +236,10 @@ def findings(rows, claims, worker_timeout=None) -> list[str]:
             out.append(f"{fault}: {LABELS[cheapest].lower()} spends the fewest recovery tokens "
                        f"({_k(means[cheapest])} mean, {saving:.0%} below full restart).")
         answered = {name: [r.get("grade_bucket") for r in measured if r["strategy"] == name]
-                    for name in ORDER}
+                    for name in ANSWERING}
         tallies = {name: sum(b == "correct" for b in v) for name, v in answered.items() if v}
-        if tallies and len(set(tallies.values())) == 1:
+        answered = {name: buckets for name, buckets in answered.items() if buckets}
+        if tallies and len({(tallies[n], len(v)) for n, v in answered.items()}) == 1:
             out.append(f"{fault}: every answering strategy graded {next(iter(tallies.values()))}"
                        f"/{len(next(iter(answered.values())))} correct; correctness is the "
                        "guardrail here, not the dependent variable.")
@@ -270,6 +273,8 @@ LIMITATIONS = (
     "Full restart is therefore not a true from-scratch baseline: it inherits the faulted "
     "attempt's spend and has less headroom than a fresh run. This handicaps the ceiling "
     "baseline, so it understates rather than inflates the selective strategies' advantage.",
+    "PR15 selective replay has a fresh token allowance; legacy replays retain the source "
+    "usage. Compare recovery tokens and interpret token-limit outcomes with that difference.",
     "Raw branch totals (`tokens_total` in the CSV) are not comparable across strategies for "
     "the same reason; only recovery tokens are.",
     "Worker retry completing under `max_failures: 1` is not evidence the fault became "
@@ -316,6 +321,9 @@ def markdown(meta, sources, rows) -> str:
         for role, m in meta["models"].items())
     served = sorted({name for s in sources for name in s.get("models_served") or []})
     tool_failure = meta["config"]["tool_failure"]
+    measured = {(row["source_id"], row["strategy"]) for row in _measured(rows)}
+    missing = [f"{LABELS[name]} {sum((s['source_id'], name) not in measured for s in sources)}"
+               for name in STRATEGIES]
     lines = [
         "# Phase 2: tool-fault recovery",
         "",
@@ -324,8 +332,11 @@ def markdown(meta, sources, rows) -> str:
         f"(`persistent: {str(tool_failure['persistent']).lower()}`, "
         f"`max_failures: {json.dumps(tool_failure['max_failures'])}`) and "
         f"`interrupt_on_fault: {tool_failure['interrupt_on_fault']}`, "
-        f"`always_verify: {str(meta['config']['always_verify']).lower()}`; all six strategies "
+        f"`always_verify: {str(meta['config']['always_verify']).lower()}`; strategies "
         "then recover from that same stopped attempt.",
+        "PR15 selective replay uses the automatic recovery selector and executor after "
+        "the shared interruption; detection latency and detect_after are not measured.",
+        "Missing strategy measurements: " + ", ".join(missing) + ".",
         "",
         f"Models: {models}." + (f" Endpoint reported: {', '.join(served)}." if served else ""),
         f"Config hash `{meta['config_hash'][:16]}`; questions {' '.join(questions)}; "
@@ -348,12 +359,13 @@ def markdown(meta, sources, rows) -> str:
         "",
         "Recovery tokens: what the strategy alone spent (`tokens_recovery`), each recovery "
         "branch's recorded total minus the source usage `recover()` restored into it; grading "
-        "is excluded (judge tokens are in the CSV).",
+        "is excluded (judge tokens are in the CSV). PR15 selective replay starts with fresh "
+        "usage, so its branch total is already recovery-only.",
         "",
         "Redundant tokens: source-attempt work that is discarded and redone (full restart: "
         "the whole source attempt; batch replay: everything after the pre-batch checkpoint, "
         "i.e. every Worker in the faulted batch; cached batch replay: that, less the siblings "
-        "served from the cache; worker recovery and worker retry: each faulted Worker's calls "
+        "served from the cache; PR15 selective replay uses its own selected cache; worker recovery and worker retry: each faulted Worker's calls "
         "after its denied read, where they resume; no recovery: none). Unlike totals, it does "
         "not depend on the path the Lead takes after recovery.",
         "",

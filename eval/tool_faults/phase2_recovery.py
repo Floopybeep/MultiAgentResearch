@@ -1,9 +1,9 @@
-"""Phase 2: the six tool-fault recovery strategies over real FRAMES questions.
+"""Phase 2: seven tool-fault recovery strategies over real FRAMES questions.
 
 A cell is one (question, fault mode) pair. Each cell runs one source attempt with the
 question's section-6 target document denied and tool_failure.interrupt_on_fault="batch",
 then hands that same stopped attempt to every strategy in STRATEGIES. One source attempt
-per cell, not one per strategy: six would cost six times as much and give each strategy
+per cell, not one per strategy: separate sources would cost more and give each strategy
 a different Lead history to recover from, which is the variance the comparison removes.
 
 Dry run is the default and makes no model call: it prints the plan, with per-cell token
@@ -31,13 +31,13 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-from multi_agent_research import prompts, selective
+from multi_agent_research import automatic_recovery, prompts, selective
 from multi_agent_research.config import RunConfig
 from multi_agent_research.frames import load_frames, prepare_documents, select_examples
 from multi_agent_research.grading import grade_answer
-from multi_agent_research.runner import _build_clean_restart_config, run_qa
+from multi_agent_research.runner import _build_clean_restart_config, resume_selective, run_qa
 from multi_agent_research.runtime import Runtime
-from multi_agent_research.selective_strategies import STRATEGIES
+from multi_agent_research.selective_strategies import STRATEGIES as LEGACY_STRATEGIES
 from multi_agent_research.tools.documents import LocalDocument, OracleDocuments
 
 # The reporter's split between a harness/API error and a strategy's own result; eval/
@@ -55,7 +55,8 @@ DEFAULT_BASIS = Path("eval/tool_faults/reports/tier-2.json")
 DEFAULT_OUT = Path("runs/phase2-tool-recovery")
 # Strategies that end in a Lead replay, so they have an answer to grade. worker_retry
 # stops at the workers and no_recovery is the interrupted attempt itself.
-ANSWERING = frozenset({"full_restart", "batch_replay", "batch_replay_cached", "worker_recovery"})
+ANSWERING = frozenset({"full_restart", "batch_replay", "batch_replay_cached", "worker_recovery",
+                        "selective_recovery"})
 # Tier 2 full-restart traces (runs/tier2-s*): 362 model calls for 2,006,264 tokens.
 TOKENS_PER_CALL = 5542
 # Ceiling per judged answer: the judge's 1024 output tokens plus question, gold and answer.
@@ -65,6 +66,29 @@ SPEND_ABORT = 3  # exit status when the spend cap stops the sweep
 
 class SpendCapReached(Exception):
     pass
+
+
+async def selective_recovery(attempt_dir, *, model, output_root):
+    """PR15 replay branch; the source is shared and usage starts at zero."""
+    root = Path(output_root).resolve() / "selective_recovery"
+    root.mkdir(parents=True, exist_ok=False)
+    result = await resume_selective(attempt_dir, model=model, output_dir=root / "replay")
+    events = selective.own_events(result["output_dir"], result["run_id"])
+    return dict(
+        name="selective_recovery", status=result["status"], stop_reason=result["stop_reason"],
+        answer=result["answer"], workers_executed=sum(e["event_type"] == "worker.started"
+                                                    for e in events),
+        workers_reused=sum(e["event_type"] == "worker.reused" for e in events),
+        workers_resumed=0, worker_model_calls=sum(
+            e["event_type"] == "model.request" and
+            selective.WORKER_AGENT.fullmatch(e["agent_id"]) is not None for e in events),
+        recover_calls=1, branch_dirs=[result["output_dir"]],
+        tokens_total=result["usage"]["total_tokens"],
+        tokens_recovery=result["usage"]["total_tokens"], usage_is_incremental=True,
+    )
+
+
+STRATEGIES = {**LEGACY_STRATEGIES, "selective_recovery": selective_recovery}
 
 
 # ---- inputs ---------------------------------------------------------------------------
@@ -136,6 +160,8 @@ def cell_config(base: RunConfig, mode: str, document_id: str, output_dir) -> Run
         "replay_cache_path": None,
     }
     config["delegation_recovery"]["enabled"] = False
+    config["selective_recovery"] = {"enabled": False, "detect_after": 0}
+    config["distractors"]["enabled"] = False
     config.update(always_verify=False, full_restart=False, output_dir=str(output_dir))
     return RunConfig.model_validate(config)  # model_validate, so the validators run
 
@@ -146,6 +172,13 @@ def sweep_settings(config: RunConfig) -> dict:
     body.pop("output_dir")
     for key in ("mode", "document_ids"):
         body["tool_failure"].pop(key)
+    # Default-only PR15 schema additions must not invalidate pre-PR15 saved sweeps.
+    defaults = RunConfig().model_dump(mode="json")
+    for key in ("selective_recovery", "distractors", "document_truncation", "document_misrouting"):
+        if body[key] == defaults[key]:
+            body.pop(key)
+    if body["worker_budget_faults"]["turn_budget"] == defaults["worker_budget_faults"]["turn_budget"]:
+        body["worker_budget_faults"].pop("turn_budget")
     return body
 
 
@@ -167,29 +200,42 @@ def plan_cells(question_ids, modes, targets, basis) -> list[dict]:
 # ---- rows -----------------------------------------------------------------------------
 
 
-def read_rows(path) -> list[dict]:
+def read_rows(path, *, repair=False) -> list[dict]:
+    """Ignore an incomplete tail when reading; remove it before any further append."""
     path = Path(path)
     if not path.is_file():
         return []
-    lines = path.read_text(encoding="utf-8").splitlines()
-    rows = []
+    lines = path.read_bytes().splitlines(keepends=True)
+    rows, valid_bytes = [], 0
     for number, line in enumerate(lines, 1):
-        if not line.strip():
-            continue
         try:
-            rows.append(json.loads(line))
-        except json.JSONDecodeError:
-            # Only a write cut off by a crash can leave a bad line, and only the last one.
-            # Dropping it reruns that one unit; anything earlier is real corruption.
+            if line.strip():
+                rows.append(json.loads(line))
+        except (json.JSONDecodeError, UnicodeDecodeError):
             if number != len(lines):
                 raise
             print(f"warning: ignoring a truncated last line in {path}", file=sys.stderr)
+            if repair:
+                with path.open("r+b") as stream:
+                    stream.truncate(valid_bytes)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            break
+        valid_bytes += len(line)
     return rows
 
 
 def append_row(path, row: dict) -> None:
-    with Path(path).open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps(row, sort_keys=True) + "\n")
+    path = Path(path)
+    read_rows(path, repair=True)
+    # A complete JSON record can also survive a crash without its trailing newline.
+    needs_newline = False
+    if path.exists() and path.stat().st_size:
+        with path.open("rb") as stream:
+            stream.seek(-1, os.SEEK_END)
+            needs_newline = stream.read(1) != b"\n"
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(("\n" if needs_newline else "") + json.dumps(row, sort_keys=True) + "\n")
         stream.flush()
         os.fsync(stream.fileno())
 
@@ -221,14 +267,16 @@ def _dearest_rate(config: RunConfig) -> float:
                for rate in (role.input_cost_per_million, role.output_cost_per_million))
 
 
-def branch_spend(output_root, source_dir, config: RunConfig) -> tuple[int, float, bool]:
-    """(tokens, dollars, estimated) spent by every recover() branch under output_root.
+def branch_spend(output_root, source_dir, config: RunConfig, *, incremental=False) -> tuple[int, float, bool]:
+    """(tokens, dollars, estimated) spent by every recovery branch under output_root.
 
     Read from the branches on disk rather than the StrategyOutcome, so a strategy that
     raised partway still has the calls it did make counted against the cap. Each
     branch's recorded usage starts from the source attempt's, restored by recover().
+    PR15 replay instead sets incremental=True: its ledger starts at zero.
     """
-    restored = _usage(source_dir)
+    restored = (_usage(source_dir) if not incremental else
+                {"input_tokens": 0, "output_tokens": 0, "cost_known": True, "cost": 0.0})
     tokens, dollars, estimated = 0, 0.0, False
     for database in sorted(Path(output_root).glob("*/*/events.sqlite")):
         usage = _usage(database.parent)
@@ -274,6 +322,7 @@ def redundant_tokens(attempt_dir) -> dict[str, int]:
     cut = next(e["sequence"] for e in events
                if e["event_type"] == "delegation.request" and e.get("batch_id") == batch)
     cached = set(selective.sibling_cache(root, batch, exclude=min(first)))
+    automatic_cached = set(automatic_recovery.plan(root)[1])
     after = [(agent, tokens) for sequence, agent, tokens in responses if sequence > cut]
     resumed = sum(tokens for sequence, agent, tokens in responses
                   if agent in first and sequence > first[agent]["event_sequence"])
@@ -283,6 +332,7 @@ def redundant_tokens(attempt_dir) -> dict[str, int]:
         "full_restart": sum(tokens for _, _, tokens in responses),
         "batch_replay": sum(tokens for _, tokens in after),
         "batch_replay_cached": sum(tokens for agent, tokens in after if agent not in cached),
+        "selective_recovery": sum(tokens for agent, tokens in after if agent not in automatic_cached),
         "worker_recovery": resumed + lead_after,
         "worker_retry": resumed,
     }
@@ -396,7 +446,9 @@ async def run_strategy(name, source, example, config, model, strategies_dir, dig
            "output_root": str(output_root), "status": None, "stop_reason": None,
            "answer": None, "error": None, "grade_bucket": None, "correct": None,
            "grade_method": None, "judge_tokens": 0,
-           "redundant_tokens": source["redundant_tokens"][name]}
+           "redundant_tokens": (source["redundant_tokens"][name]
+                                if name in source["redundant_tokens"] else
+                                redundant_tokens(attempt)[name])}
     judge_cost = 0.0
     try:
         outcome = await STRATEGIES[name](attempt, model=model, output_root=output_root)
@@ -418,7 +470,8 @@ async def run_strategy(name, source, example, config, model, strategies_dir, dig
         row["grade_bucket"] = grade_bucket(name, outcome["status"], outcome["answer"], graded)
     except Exception as exc:
         row.update(status="error", error=_error(exc))
-    tokens, dollars, estimated = branch_spend(output_root, attempt, config)
+    tokens, dollars, estimated = branch_spend(
+        output_root, attempt, config, incremental=name == "selective_recovery")
     row.update(branch_tokens=tokens, cost_usd=dollars + judge_cost, cost_estimated=estimated,
                seconds=time.monotonic() - started, finished_at=_now())
     return row
@@ -615,6 +668,7 @@ def write_meta(out, cells, base, basis, args):
                 "source": basis["source"], "usd_per_million": basis["usd_per_million"]},
             "invocations": [],
         }
+    meta["strategies"] = list(STRATEGIES)
     meta["question_ids"] = list(dict.fromkeys(
         [*meta.get("question_ids", []), *(c["question_id"] for c in cells)]))
     meta["modes"] = list(dict.fromkeys([*meta.get("modes", []), *(c["mode"] for c in cells)]))

@@ -76,3 +76,31 @@ Compare each arm against the clean control, never against each other.
 Shared infrastructure stays at `eval/`: `shared_10_question_ids.txt`,
 `v2_screening_report.json`, `build_v2_report.py`, `screen_baseline.py`. Run everything from
 the repository root. Traces live under `runs/` and are gitignored.
+
+
+### Seventh branch: PR15 selective replay
+
+The Phase 2 harness now evaluates seven branches. `selective_recovery` uses PR15's
+fault-event selector, healthy-result cache, rollback-batch scope, and clean replay
+executor on the same stopped source as the existing six strategies. This isolates
+recovery behavior; it does not measure automatic detection latency or `detect_after`.
+The source config disables automatic recovery, verification, online delegation recovery,
+and distractors so no other experiment changes the shared starting point.
+
+PR15 replay starts with fresh usage and a fresh token allowance. Its entire branch
+usage is recovery cost; the legacy strategies still subtract restored source usage.
+Grading is separate for every answering branch. The report includes the seventh
+branch and identifies missing measurements without extending the historical four-way
+cost ordering to assume where PR15 will rank.
+
+Existing six-strategy sweeps can resume in their original output directory. Disabled
+PR15 defaults do not alter the old config hash, and only the missing seventh branch
+runs for completed cells. Genuine config changes are still rejected. Interrupted
+JSONL tails are repaired before the next result is appended; interior corruption is
+rejected. The timeout test now allows sufficient time for checkpoint I/O before the
+first injected denial.
+
+The committed `results/phase2_recovery.csv` and `.md` remain the original six-strategy
+measurements. No live measurements for the seventh branch have been collected here;
+run the harness and reporter to produce a new seven-strategy comparison. Offline tests
+validate execution and accounting, not the published model-performance conclusions.
