@@ -186,6 +186,63 @@ async def _run_attempt(
     return runtime.log.redact(result)
 
 
+def _open_selective_branch(source, rollback, *, model, output_dir=None):
+    """Shared setup for automatic recovery and evaluation of a stopped source."""
+    source = Path(source).resolve()
+    cache_dir = Path(output_dir).parent if output_dir else source.parent
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_path = cache_dir / f"{selective.record(source, 'run')['run_id']}-selective-cache.json"
+    selective.write_cache(cache_path, rollback[1])
+    runtime, point, _ = open_branch(
+        source, rollback[0], model=model, disable_faults=True,
+        replay_cache_path=str(cache_path), output_dir=output_dir,
+    )
+    if rollback[1]:
+        runtime.replay_cache_batch = int(
+            automatic_recovery.WORKER.fullmatch(next(iter(rollback[1])))[1])
+    # Keep causal history; count only this new attempt's work.
+    runtime.injected_faults = []
+    runtime.document_injection_count = 0
+    return runtime, point
+
+
+async def resume_selective(run_dir, *, model, output_dir):
+    """Evaluate PR15's clean replay from a shared stopped, fault-interrupted source.
+
+    Uses the same selector, cache scoping and attempt executor as run_qa. It measures
+    recovery after detection, not detection latency. Usage is fresh, unlike recover().
+    Grading is left to the caller, so recovery tokens exclude evaluation costs.
+    """
+    if model is None:
+        raise ValueError("Pass an explicit model")
+    source = Path(run_dir).resolve()
+    previous = selective.record(source, "run")
+    if previous["status"] != "interrupted" or previous["stop_reason"] != "fault_injected":
+        raise ValueError("Selective replay requires a fault-interrupted source")
+    runtime, point = _open_selective_branch(
+        source, automatic_recovery.plan(source), model=model, output_dir=output_dir,
+    )
+    try:
+        runtime.config.full_restart = runtime.config.always_verify = False
+        runtime.config.delegation_recovery.enabled = False
+        runtime.config.selective_recovery.enabled = True
+        runtime.config.selective_recovery.detect_after = 0
+        runtime.db.record("config", runtime.config.model_dump(mode="json"))
+        runtime.attempt_number = 2
+        runtime.faults_enabled = False
+        result = await _run_attempt(runtime, previous["question"], None,
+                                    previous.get("metadata"), 2, previous["run_id"], point)
+        result.update(scope=point["graph"], usage_is_incremental=True,
+                      error=result["stop_reason"] if result["status"] == "failed" else None)
+        runtime.event("run.finished", "system", result)
+        runtime.db.record("run", result)
+        for name in ("run.json", "recovery.json"):
+            (runtime.root / name).write_text(json.dumps(result, indent=2), encoding="utf-8")
+        return result
+    finally:
+        runtime.close()
+
+
 async def run_qa(
     question: str, config: RunConfig, model: ModelAdapter, documents: OracleDocuments,
     *, reference_answer: str | None = None, metadata: dict[str, Any] | None = None,
@@ -212,19 +269,10 @@ async def run_qa(
             )
         else:
             source = Path(attempts[0]["output_dir"])
-            cache_path = source.parent / f"{attempts[0]['run_id']}-selective-cache.json"
-            selective.write_cache(cache_path, rollback[1])
-            runtime, point, _ = open_branch(
-                source, rollback[0], model=model, disable_faults=True,
-                replay_cache_path=str(cache_path),
+            runtime, point = _open_selective_branch(
+                source, rollback, model=model,
                 output_dir=question_root / "attempt-2" if question_root else None,
             )
-            if rollback[1]:
-                runtime.replay_cache_batch = int(
-                    automatic_recovery.WORKER.fullmatch(next(iter(rollback[1])))[1])
-            # Keep restored causal history, but count only this new attempt's work.
-            runtime.injected_faults = []
-            runtime.document_injection_count = 0
         runtime.attempt_number = number
         runtime.faults_enabled = number == 1
         previous_run_id = attempts[-1]["run_id"] if attempts else None

@@ -2,8 +2,10 @@
 
 import json
 import re
+from pathlib import Path
 
 from . import selective
+from .storage.artifacts import ArtifactStore
 
 WORKER = re.compile(r"batch([1-9]\d*)-worker[1-9]\d*")
 
@@ -41,7 +43,27 @@ def rollback(runtime):
     agents = faulted_agents(runtime)
     if not agents:
         return None
-    root = runtime.root
+    return _rollback(runtime.root, runtime.run_id, agents, runtime.artifacts.get)
+
+
+def plan(run_dir):
+    """Select the same rollback/cache from a stopped run without opening a new runtime."""
+    from .runtime import INJECTION_EVENTS
+    root = Path(run_dir).resolve()
+    run_id = selective.record(root, "run")["run_id"]
+    artifacts = ArtifactStore(root / "artifacts")
+    agents = set()
+    for event in selective.own_events(root, run_id):
+        if event["event_type"] in INJECTION_EVENTS:
+            payload = artifacts.get(event["payload_ref"])
+            agents.add(event.get("assignment_id") or payload.get("assignment_id")
+                       or event["agent_id"])
+    if not agents:
+        raise ValueError("Selective recovery requires recorded injected faults")
+    return _rollback(root, run_id, agents, artifacts.get)
+
+
+def _rollback(root, run_id, agents, payload):
     matches = [WORKER.fullmatch(agent) for agent in agents]
     if any(match is None for match in matches):
         return selective.earliest_lead_point(root), {}
@@ -49,12 +71,12 @@ def rollback(runtime):
     cache = selective.sibling_cache(root, batch, exclude="")
     # The legacy cache matches by document + prompt, not worker position. Never let a
     # healthy duplicate assignment mask a faulted one. Collapse safe duplicate keys.
-    requests = [e for e in selective.own_events(root, runtime.run_id)
+    requests = [e for e in selective.own_events(root, run_id)
                 if e["event_type"] == "delegation.request" and e.get("batch_id") == batch]
     affected = set()
     for position, event in enumerate(requests, 1):
         if f"batch{batch}-worker{position}" in agents:
-            args = runtime.artifacts.get(event["payload_ref"])["args"]
+            args = payload(event["payload_ref"])["args"]
             affected.add((args["document_id"], selective.assignment_digest(args["prompt"])))
     reusable, seen = {}, set()
     for agent, entry in cache.items():
