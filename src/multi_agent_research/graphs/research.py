@@ -9,9 +9,8 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
-from .. import selective
+from .. import automatic_recovery, selective
 from ..fault_injections import model_visible
-from ..faults.pipeline import PipelineFaultInjector
 from ..runtime import BudgetExceeded, Runtime
 from ..schemas import (
     AgentState,
@@ -22,7 +21,6 @@ from ..schemas import (
     run_blocking_subagent,
     submit_answer,
 )
-from ..tools.connection_drop import select_dropped
 from ..verification import verify_boundary
 from .worker import run_worker
 
@@ -33,7 +31,7 @@ def build_research(
     runtime: Runtime, checkpointer: BaseCheckpointSaver | None,
 ) -> CompiledStateGraph:
     cfg = runtime.config
-    injector = PipelineFaultInjector(cfg.pipeline_fault)
+    injector = runtime.faults.pipeline
     recovery = cfg.delegation_recovery
 
     def finished_result(agent):
@@ -51,6 +49,10 @@ def build_research(
         return (event["event_id"], result) if result.status == "completed" else None
 
     def finish_node(result):
+        if automatic_recovery.should_interrupt(
+            runtime, result.get("batches", 0), submitting=result.get("status") == "completed",
+        ):
+            return {**result, "status": "interrupted", "stop_reason": "fault_injected"}
         # Only explicit oracle events stop a completed node or joined worker batch.
         if (cfg.full_restart and runtime.attempt_number == 1 and runtime.injected_faults):
             return {**result, "status": "interrupted", "stop_reason": "fault_injected"}
@@ -148,10 +150,10 @@ def build_research(
             dropped, timed_out = [], []
             if (runtime.faults_enabled and runtime.memory.ref and batch <= cfg.max_batches):
                 executable = min(len(delegated), cfg.max_workers_per_batch)
-                dropped = select_dropped(cfg.connection_drop, batch, executable)
-                timed_out = select_dropped(cfg.result_timeout, batch, executable)
+                dropped, timed_out = runtime.faults.delegation_selection(batch, executable)
             # Validated once per batch; a None path never touches the filesystem.
             replay_cache = (None if cfg.tool_failure.replay_cache_path is None
+                            or runtime.replay_cache_batch not in (None, batch)
                             else selective.load_cache(cfg.tool_failure.replay_cache_path))
             delivery_parents = {}
 

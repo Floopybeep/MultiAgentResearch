@@ -5,7 +5,7 @@ from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
 
 from .. import prompts
-from ..fault_injections import GENERATION_STOPS, WorkerBudgetFaults
+from ..fault_injections import GENERATION_STOPS
 from ..runtime import BudgetExceeded
 from ..schemas import AgentState, WorkerResult, complete_task, read_document
 
@@ -14,7 +14,7 @@ TOOLS = [read_document, complete_task]
 
 def build_worker(runtime, agent, checkpointer, *, document_id: str, faults=None):
     cfg = runtime.config
-    faults = faults if faults is not None else WorkerBudgetFaults.for_worker(runtime, agent)
+    faults = faults if faults is not None else runtime.faults.worker_budget(agent)
 
     def finish(state, status, reason, **kwargs):
         return {
@@ -29,6 +29,7 @@ def build_worker(runtime, agent, checkpointer, *, document_id: str, faults=None)
                 state, "budget_exhausted", "worker_turn_limit", document_ids=state.get("documents", [])
             )
         try:
+            runtime.faults.check_turn_budget(agent, state.get("turns", 0))
             consumed = state.get("output_tokens", 0)
             limit = faults.generation_limit(consumed)
             if limit == 0:
@@ -147,7 +148,7 @@ async def run_worker(runtime, agent, prompt, checkpointer, *, document_id: str):
         "worker.started", agent, {"assignment": prompt, "document_id": document_id},
         runtime.observed.get(agent, []).copy(),
     )
-    faults = WorkerBudgetFaults.for_worker(runtime, agent)
+    faults = runtime.faults.worker_budget(agent)
     graph = build_worker(runtime, agent, checkpointer, document_id=document_id, faults=faults)
     state = None
     try:
