@@ -76,6 +76,40 @@ worker_budget_faults:
     max_tool_calls: 1  # Reads, failed calls and complete_task all count.
     target_workers: []
     seed: 42
+  turn_budget: # added via PR15, limits selected workers' model turns
+    enabled: false # added via PR15, enables the injected turn budget
+    max_turns: 1 # added via PR15, sets model turns allowed before exhaustion
+    probability: 1.0 # added via PR15, selects workers with the existing seeded rule
+    target_workers: [] # added via PR15, restricts assignment IDs; empty means all
+    seed: 42 # added via PR15, makes worker selection reproducible
+
+document_misrouting: # added via PR15, configures wrong-article responses
+  enabled: false # added via PR15, enables document misrouting
+  num_docs: 1 # added via PR15, targets the first N distinct documents read
+  seed: 0 # added via PR15, selects replacement articles reproducibly
+  overrides: {} # added via PR15, maps requested corpus IDs to replacement corpus IDs
+  corpus_dir: corpus # added via PR15, locates replacement article snapshots
+  max_fires: 1 # added via PR15, caps corrupt responses per targeted document
+
+document_truncation: # added via PR15, configures silently shortened documents
+  enabled: false # added via PR15, enables document truncation
+  num_docs: 1 # added via PR15, targets N documents whose reads reach the cut
+  keep_fraction: 0.35 # added via PR15, sets the approximate fraction retained
+  max_fires: 1 # added via PR15, caps truncated responses per targeted document
+
+selective_recovery: # added via PR15, replays affected batches using healthy results
+  enabled: false # added via PR15, enables one automatic fault-free replay
+  detect_after: 0 # added via PR15, waits N further batches or until answer submission
+
+# Optional catalog expansion follows all fault settings. Canonical document IDs stay stable.
+distractors: # added via PR15, configures similar non-oracle corpus articles
+  enabled: false # added via PR15, enables distractors without changing the default catalog
+  min_per_oracle: 1 # added via PR15, sets the minimum target count per oracle article
+  max_per_oracle: 4 # added via PR15, sets the maximum target count per oracle article
+  top_m: 10 # added via PR15, samples from the M nearest non-oracle candidates
+  max_total_docs: 10 # added via PR15, caps the catalog while retaining all oracle articles
+  seed: 0 # added via PR15, makes sampling and catalog shuffling reproducible
+
 max_lead_turns: 10
 max_worker_turns: 5
 # Per worker: search + fetch + failed calls + completion; also rendered in the worker prompt.

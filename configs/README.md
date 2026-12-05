@@ -338,3 +338,27 @@ generation faults add `fault.budget.generation` per call, and `model.request` re
 the effective `max_output_tokens`. These events show that a limit applied or was hit;
 they do not establish an effect on the answer. Disabled faults add no events.
 A worker stopped by `dispatch_failure` never runs and so has no budget decision.
+
+
+## PR15 additions, with the existing interface
+
+All previously supported configuration sections and `enabled` switches keep their
+meaning. There is no class-name `faults` list and no replacement `recovery` enum.
+See `baseline.yaml` for all new fields and their inline `added via PR15` comments.
+Distractors are deliberately placed after the fault sections.
+
+- `document_misrouting`: serve an alternative local article under the requested ID.
+  `overrides` uses canonical corpus IDs; `corpus_dir` locates the replacement snapshots.
+- `document_truncation`: hide an article's tail and adjust pagination at the cut.
+- `worker_budget_faults.turn_budget`: inject a model-turn cap with the same
+  probability/seed/worker selection interface as existing worker budgets.
+- `selective_recovery`: automatically select a pre-batch checkpoint using injection
+  records, disable faults, and reuse healthy sibling deliveries. `detect_after` waits
+  additional batches; it does not alter the timing of existing full restart.
+- `distractors`: select similar non-oracle articles from the existing corpus. Candidate
+  availability and the total catalog limit can reduce the per-oracle target counts;
+  required oracle articles are never removed. IDs remain stable for fault targeting.
+
+New fields default to disabled. Existing generation budgets still support both scopes;
+existing tool budgets still count completion calls. PR14's manual strategies, replay
+cache paths and fault-disable option remain available.

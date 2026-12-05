@@ -81,8 +81,13 @@ class ToolCallBudgetFaultConfig(WorkerFaultSelectionConfig):
     max_tool_calls: int = Field(default=1, ge=0, strict=True)
 
 
+class TurnBudgetFaultConfig(WorkerFaultSelectionConfig):
+    max_turns: int = Field(default=1, ge=0, strict=True)
+
+
 class WorkerBudgetFaultConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    turn_budget: TurnBudgetFaultConfig = Field(default_factory=TurnBudgetFaultConfig)
     generation_budget: GenerationBudgetFaultConfig = Field(default_factory=GenerationBudgetFaultConfig)
     tool_call_budget: ToolCallBudgetFaultConfig = Field(default_factory=ToolCallBudgetFaultConfig)
 
@@ -159,6 +164,46 @@ class DelegationRecoveryConfig(BaseModel):
     max_retries: int = Field(default=1, ge=0)
 
 
+class DocumentTruncationConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = False
+    num_docs: int = Field(default=1, ge=1)
+    keep_fraction: float = Field(default=0.35, gt=0, lt=1)
+    max_fires: int = Field(default=1, ge=1)
+
+
+class DocumentMisroutingConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = False
+    num_docs: int = Field(default=1, ge=1)
+    seed: int = 0
+    overrides: dict[str, str] = Field(default_factory=dict)
+    corpus_dir: Path = Path("corpus")
+    max_fires: int = Field(default=1, ge=1)
+
+
+class SelectiveRecoveryConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = False
+    detect_after: int = Field(default=0, ge=0)
+
+
+class DistractorConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = False
+    min_per_oracle: int = Field(default=1, ge=0)
+    max_per_oracle: int = Field(default=4, ge=0)
+    top_m: int = Field(default=10, ge=1)
+    max_total_docs: int = Field(default=10, ge=1)
+    seed: int = 0
+
+    @model_validator(mode="after")
+    def validate_range(self):
+        if self.min_per_oracle > self.max_per_oracle:
+            raise ValueError("min_per_oracle must not exceed max_per_oracle")
+        return self
+
+
 class RunConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     lead: ModelConfig = Field(
@@ -192,6 +237,10 @@ class RunConfig(BaseModel):
     delegation_recovery: DelegationRecoveryConfig = Field(
         default_factory=DelegationRecoveryConfig
     )
+    document_truncation: DocumentTruncationConfig = Field(default_factory=DocumentTruncationConfig)
+    document_misrouting: DocumentMisroutingConfig = Field(default_factory=DocumentMisroutingConfig)
+    selective_recovery: SelectiveRecoveryConfig = Field(default_factory=SelectiveRecoveryConfig)
+    distractors: DistractorConfig = Field(default_factory=DistractorConfig)
     output_dir: Path = Path("runs")
 
     @model_validator(mode="after")
@@ -213,6 +262,10 @@ class RunConfig(BaseModel):
 
     @model_validator(mode="after")
     def separate_strategies(self):
+        if self.selective_recovery.enabled and (
+            self.full_restart or self.always_verify or self.delegation_recovery.enabled
+        ):
+            raise ValueError("selective_recovery must be used without other recovery strategies")
         if self.full_restart and self.always_verify:
             raise ValueError("full_restart and always_verify are mutually exclusive")
         # Off under full_restart and always_verify: those strategies measure their own
@@ -223,6 +276,8 @@ class RunConfig(BaseModel):
 
     @property
     def strategy(self) -> str:
+        if self.selective_recovery.enabled:
+            return "selective-recovery"
         if self.full_restart:
             return "full-restart"
         if self.always_verify:

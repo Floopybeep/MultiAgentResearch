@@ -149,21 +149,11 @@ def _backup(source, destination):
             src.backup(dst)
 
 
-async def recover(run_dir: Path, recovery_point_id: str, *, model=None,
-                  replay_cache_path: str | None = None,
-                  output_dir: Path | None = None, disable_faults: bool = False) -> dict:
-    """Replay a stopped attempt into a new directory; never overwrite its history.
-
-    Lead points resume the Lead chain. Worker points resume only that worker.
-    Parallel delegation points resume the whole batch. Judge/verifier points
-    replay only their model request. No automatic downstream result replacement.
-    With disable_faults, the replay uses the same fault-free config as full restart,
-    which models transient faults that do not recur on retry.
-    """
+def open_branch(run_dir: Path, recovery_point_id: str, *, model=None,
+                replay_cache_path: str | None = None, output_dir: Path | None = None,
+                disable_faults: bool = False):
+    """Restore a checkpoint into an isolated branch, leaving usage fresh for the caller."""
     from .config import RunConfig
-    from .fault_injections import WorkerBudgetFaults
-    from .graphs.research import build_research
-    from .graphs.worker import build_worker
     from .models.adapter import OpenAIChatCompletionsAdapter
     from .runner import _build_clean_restart_config
     from .runtime import Runtime
@@ -212,26 +202,52 @@ async def recover(run_dir: Path, recovery_point_id: str, *, model=None,
                       root=destination, restore=True)
     runtime.recovery.lineage_id = point["lineage_id"]
     runtime.recovery.branch_id = branch
+    try:
+        runtime.restore_recovery_snapshot(artifacts.get(point["runtime_snapshot_ref"]))
+        if disable_faults:
+            runtime.faults_enabled = False
+        runtime.event("recovery.started", "system", {
+            "source_dir": str(source), "source_recovery_point": recovery_point_id,
+            "branch_id": branch, "scope": point["graph"], "faults_disabled": disable_faults,
+        })
+    except BaseException:
+        runtime.close()
+        raise
+    return runtime, point, usage
+
+
+async def recover(run_dir: Path, recovery_point_id: str, *, model=None,
+                  replay_cache_path: str | None = None,
+                  output_dir: Path | None = None, disable_faults: bool = False) -> dict:
+    """Replay a stopped attempt into a new directory; never overwrite its history.
+
+    Lead points resume the Lead chain. Worker points resume only that worker.
+    Parallel delegation points resume the whole batch. Judge/verifier points
+    replay only their model request. No automatic downstream result replacement.
+    With disable_faults, the replay uses the same fault-free config as full restart,
+    which models transient faults that do not recur on retry.
+    """
+    from .fault_injections import WorkerBudgetFaults
+    from .graphs.research import build_research
+    from .graphs.worker import build_worker
+
+    runtime, point, usage = open_branch(
+        run_dir, recovery_point_id, model=model, replay_cache_path=replay_cache_path,
+        output_dir=output_dir, disable_faults=disable_faults,
+    )
+    config, destination, branch = runtime.config, runtime.root, runtime.recovery.branch_id
     descriptor = point["graph"]
     started = asyncio.get_running_loop().time()
     result = None
     try:
-        runtime.restore_recovery_snapshot(artifacts.get(point["runtime_snapshot_ref"]))
-        if disable_faults:
-            # The snapshot restores faults_enabled from the source attempt.
-            runtime.faults_enabled = False
         runtime.restore_usage(usage)
-        runtime.event("recovery.started", "system", {
-            "source_dir": str(source), "source_recovery_point": recovery_point_id,
-            "branch_id": branch, "scope": descriptor, "faults_disabled": disable_faults,
-        })
         async with checkpoint_store(destination / point["checkpoint_file"]) as saver:
             if descriptor["kind"] == "lead":
                 graph = build_research(runtime, saver)
                 timeout = config.run_timeout_seconds
             elif descriptor["kind"] == "worker":
-                faults = WorkerBudgetFaults(config, descriptor["generation_active"],
-                                           descriptor["tools_active"])
+                faults = WorkerBudgetFaults(config, descriptor["generation_active"] and not disable_faults,
+                                           descriptor["tools_active"] and not disable_faults)
                 graph = build_worker(runtime, point["agent_id"], saver,
                                      document_id=descriptor["document_id"], faults=faults)
                 timeout = config.worker_timeout_seconds

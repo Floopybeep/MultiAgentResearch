@@ -4,8 +4,8 @@
 
 This project studies **Failure Propagation and Recovery in Multi-Agent Systems**.
 The active task is **FRAMES multi-hop QA** with the question's gold Wikipedia
-articles as an oracle local evidence collection. No RAG, global index, or runtime
-web search. See README for the current scope and open research design tasks.
+articles as an oracle local evidence collection. Optional PR15 distractors use a local
+TF-IDF index for catalog construction; default runs remain oracle-only. No runtime web search. See README for the current scope and open research design tasks.
 
 The deliverable is a minimal framework migration, not the full Phase 1 study:
 local data loading, Lead → parallel Reader Workers → reassessment, `{answer}`,
@@ -16,8 +16,8 @@ do not expand them into frameworks. General fault coverage and propagation metri
 remain open design work. Manual
 call-indexed checkpoint replay, full restart and inter-agent verification are
 implemented. See README.md, "Per-call checkpoints and manual recovery", for the
-recovery API, IDs and scope. Automatic rollback selection/detection and downstream
-result replacement remain out of scope. Acceptance is the user's real full run and
+recovery API, IDs and scope. Optional PR15 selective recovery uses injection events as an oracle to choose a
+batch checkpoint and reuse healthy sibling results. Independent fault diagnosis remains out of scope. Acceptance is the user's real full run and
 trace inspection. **Do not run
 smoke tests or substitute synthetic evidence**, or claim readiness from mock counts.
 
