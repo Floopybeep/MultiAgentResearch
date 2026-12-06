@@ -44,9 +44,13 @@ def context(config, date):
 
 
 def hashes(config=None, *, include_verifier: bool = False):
-    return {
+    result = {
         role: hashlib.sha256(load(
             role, getattr(config, f"{role}_prompt", None)
         ).encode()).hexdigest()
         for role in ROLES if include_verifier or role != "verifier"
     }
+    if config is not None and config.injection_detection.enabled:
+        from ..injection_detection import PROMPT
+        result["injection_detector"] = hashlib.sha256(PROMPT.encode()).hexdigest()
+    return result

@@ -362,3 +362,30 @@ Distractors are deliberately placed after the fault sections.
 New fields default to disabled. Existing generation budgets still support both scopes;
 existing tool budgets still count completion calls. PR14's manual strategies, replay
 cache paths and fault-disable option remain available.
+
+## Automatic prompt-injection gate
+
+The [method and tested attacks](../docs/injection-checkpoint-retry.md) document
+describes detection, checkpoint replay, the clean-source simulation and its limits.
+
+See `injection-detection.yaml` for a complete opt-in configuration. Set
+`injection_detection.enabled: true`; `timeout_seconds` defaults to 20 and is capped
+at 80% of the enclosing `call_timeout_seconds`. Configure the classifier through
+`verifier` (model, options, output budget, and cost rates). The example uses a
+512-token output cap; models that spend that cap on reasoning will produce an
+unavailable verdict and quarantine the page. Choose a suitable model or budget
+based on real evaluation. Unavailable classifications do not trigger a retry.
+
+Only exact `SAFE`/`INJECTION` labels are accepted. Whitespace is allowed; explanations
+and JSON are not. `retry_with_clean_document` defaults to true. On `INJECTION`,
+this option forks the affected Worker's pre-retrieval checkpoint,
+substitutes the original corpus document, verifies it, and resumes. Callers may supply
+an explicit clean collection via `run_qa(..., clean_documents=...)`. This simulates an
+alternate source; it does not discover one. One retry per assignment is allowed, with
+shared token usage, the original timeout, and a charged failed tool call. All later
+pages in that assignment use the replacement. Healthy Workers and Lead state continue.
+
+With the option false, the fallback quarantines the affected document immediately.
+Repeated detection of the replacement, a missing replacement, or a verifier error
+also withholds evidence and stops the Worker. This setting is independent of
+`document_injection.enabled`: attacks need not come from the test injector.

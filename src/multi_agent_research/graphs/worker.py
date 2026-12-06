@@ -6,6 +6,7 @@ from langgraph.graph import END, START, StateGraph
 
 from .. import prompts
 from ..fault_injections import GENERATION_STOPS
+from ..injection_detection import RetrievalRetry
 from ..runtime import BudgetExceeded
 from ..schemas import AgentState, WorkerResult, complete_task, read_document
 
@@ -115,6 +116,8 @@ def build_worker(runtime, agent, checkpointer, *, document_id: str, faults=None)
 
         output = await runtime.call_tool(agent, call, handler)
         update = {"tool_calls": used + 1, "tool_index": index + 1}
+        if isinstance(output, dict) and output.get("error") == "DocumentQuarantined":
+            return {**update, **finish(state, "failed", output["message"])}
         if isinstance(output, dict) and "completed" in output:
             args = output["completed"]
             return {**update, **finish(
@@ -148,12 +151,30 @@ async def run_worker(runtime, agent, prompt, checkpointer, *, document_id: str):
         "worker.started", agent, {"assignment": prompt, "document_id": document_id},
         runtime.observed.get(agent, []).copy(),
     )
+    if quarantine_reason := (runtime.quarantined_documents.get(document_id)
+                             if runtime.config.injection_detection.enabled else None):
+        result = WorkerResult(assignment_id=agent, status="failed", stop_reason=quarantine_reason)
+        runtime.event("worker.finished", agent, result.model_dump(),
+                      runtime.observed[agent].copy(),
+                      duration_seconds=asyncio.get_running_loop().time() - started)
+        return result
     faults = runtime.faults.worker_budget(agent)
     graph = build_worker(runtime, agent, checkpointer, document_id=document_id, faults=faults)
     state = None
+    async def invoke_with_retry(initial, graph_config):
+        try:
+            return await graph.ainvoke(initial, graph_config, durability="sync")
+        except RetrievalRetry as retry:
+            # One retry per assignment. The replacement still passes the verifier;
+            # another detection is terminal quarantine, not another graph fork.
+            if agent in runtime.injection_retries:
+                raise
+            locator = await runtime.recovery.fork_retrieval(checkpointer, retry, agent)
+            return await graph.ainvoke(None, locator, durability="sync")
+
     try:
         state = await asyncio.wait_for(
-            graph.ainvoke(
+            invoke_with_retry(
                 {
                     "messages": [
                         SystemMessage(
@@ -176,7 +197,6 @@ async def run_worker(runtime, agent, prompt, checkpointer, *, document_id: str):
                     "recursion_limit": (2 * runtime.config.max_worker_turns
                                         + runtime.config.max_worker_tool_calls + 10),
                 },
-                durability="sync",
             ),
             runtime.config.worker_timeout_seconds,
         )
@@ -187,6 +207,10 @@ async def run_worker(runtime, agent, prompt, checkpointer, *, document_id: str):
             status="failed",
             stop_reason=f"{type(exc).__name__}: {runtime.log.redact(str(exc))}",
         )
+    if retry := runtime.injection_retries.get(agent):
+        retry.update(status=result.status, stop_reason=result.stop_reason)
+        runtime.event("injection_recovery.finished", agent, retry,
+                      runtime.observed.get(agent, [])[-1:])
     faults.log(runtime, agent, "outcome", {
         "generation_active": faults.generation_active, "tool_call_active": faults.tools_active,
         "budget_exhausted": result.stop_reason in {

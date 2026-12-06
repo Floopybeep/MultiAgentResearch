@@ -170,6 +170,9 @@ async def _run_attempt(
         status=state.get("status", "failed"), stop_reason=state.get("stop_reason"),
         answer=state.get("answer"), grade=grade, correct=grade.get("correct") if grade else None,
         worker_results=state.get("results", {}), verifications=runtime.verifications,
+        injection_checks=runtime.injection_checks,
+        injection_retries=runtime.injection_retries,
+        quarantined_documents=runtime.quarantined_documents,
         usage=runtime.usage.as_dict(),
         usage_by_role={k: v.as_dict() for k, v in runtime.usage_by_role.items()},
         solve_duration_seconds=solve_seconds, duration_seconds=elapsed, elapsed_seconds=elapsed,
@@ -247,7 +250,14 @@ async def run_qa(
     question: str, config: RunConfig, model: ModelAdapter, documents: OracleDocuments,
     *, reference_answer: str | None = None, metadata: dict[str, Any] | None = None,
     question_root: Path | None = None,
+    clean_documents: OracleDocuments | None = None,
 ) -> dict[str, Any]:
+    """Solve QA; optional clean_documents supplies simulated alternate retrievals.
+
+    The initial detection uses only retrieved content, without this clean reference;
+    replacement pages are verified normally. Omitted replacements use the original input
+    corpus before retrieval fault transforms. Gold answers remain grading-only.
+    """
     if not question.strip():
         raise ValueError("Question cannot be empty")
     # Save the experimental baseline before any injector can mutate attempt settings.
@@ -266,6 +276,7 @@ async def run_qa(
                 root=question_root / f"attempt-{number}" if question_root else None,
                 viewer_root=config.output_dir if question_root else None,
                 budget_question_key=str((metadata or {}).get("question_id", question)),
+                clean_documents=deepcopy(clean_documents),
             )
         else:
             source = Path(attempts[0]["output_dir"])

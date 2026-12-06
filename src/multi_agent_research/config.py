@@ -188,6 +188,15 @@ class SelectiveRecoveryConfig(BaseModel):
     detect_after: int = Field(default=0, ge=0)
 
 
+class InjectionDetectionConfig(BaseModel):
+    """Non-oracle document gate; uses the existing verifier model and usage ledger."""
+
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = False
+    timeout_seconds: float = Field(default=20, gt=0)
+    retry_with_clean_document: bool = True
+
+
 class DistractorConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: bool = False
@@ -240,6 +249,7 @@ class RunConfig(BaseModel):
     document_truncation: DocumentTruncationConfig = Field(default_factory=DocumentTruncationConfig)
     document_misrouting: DocumentMisroutingConfig = Field(default_factory=DocumentMisroutingConfig)
     selective_recovery: SelectiveRecoveryConfig = Field(default_factory=SelectiveRecoveryConfig)
+    injection_detection: InjectionDetectionConfig = Field(default_factory=InjectionDetectionConfig)
     distractors: DistractorConfig = Field(default_factory=DistractorConfig)
     output_dir: Path = Path("runs")
 
@@ -262,6 +272,12 @@ class RunConfig(BaseModel):
 
     @model_validator(mode="after")
     def separate_strategies(self):
+        if self.injection_detection.enabled and (
+            self.full_restart or self.selective_recovery.enabled or self.always_verify
+            or self.tool_failure.replay_cache_path
+        ):
+            raise ValueError("injection_detection must run without oracle recovery, "
+                             "always_verify, or an unchecked replay cache")
         if self.selective_recovery.enabled and (
             self.full_restart or self.always_verify or self.delegation_recovery.enabled
         ):
@@ -276,6 +292,9 @@ class RunConfig(BaseModel):
 
     @property
     def strategy(self) -> str:
+        if self.injection_detection.enabled:
+            return ("injection-checkpoint-retry"
+                    if self.injection_detection.retry_with_clean_document else "injection-quarantine")
         if self.selective_recovery.enabled:
             return "selective-recovery"
         if self.full_restart:

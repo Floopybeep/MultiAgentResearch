@@ -66,6 +66,9 @@ def build_research(
         return result
 
     async def lead(state):
+        if (cfg.injection_detection.enabled and
+                set(runtime.documents.documents) <= runtime.quarantined_documents.keys()):
+            return {"status": "failed", "stop_reason": "all_documents_quarantined"}
         if state.get("turns", 0) >= cfg.max_lead_turns:
             return finish_node({"status": "budget_exhausted", "stop_reason": "lead_turn_limit"})
         try:

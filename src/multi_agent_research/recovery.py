@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 from contextlib import closing
 from contextvars import ContextVar
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypedDict
@@ -132,6 +133,51 @@ class RecoveryPoints:
             }}, durability="sync")
             return state["response"]
 
+    async def fork_retrieval(self, saver, retry, agent):
+        """Fork only the interrupted worker's exact pre-read checkpoint.
+
+        Keep shared live runtime state, usage, and healthy siblings. Restoring the
+        whole runtime snapshot would roll back concurrent work. Pending writes from
+        the interrupted task are deliberately not copied into the new thread.
+        """
+        row = self.runtime.db.connection.execute(
+            "SELECT body FROM recovery_points WHERE recovery_point_id=?",
+            (retry.recovery_point_id,),
+        ).fetchone()
+        point = json.loads(row[0]) if row else None
+        if (not point or point["agent_id"] != agent or point["call_kind"] != "tool"
+                or point["call_name"] != "read_document"
+                or point["graph"].get("document_id") != retry.document_id
+                or point["graph"]["kind"] != "worker"):
+            raise ValueError("Injection retry requires this worker's document retrieval checkpoint")
+        saved = await saver.aget_tuple(point["graph_config"])
+        if saved is None:
+            raise ValueError("Document retrieval checkpoint is missing")
+        checkpoint = deepcopy(saved.checkpoint)
+        # Charge the blocked read without replaying or forgetting earlier tool calls.
+        values = checkpoint["channel_values"]
+        values["tool_calls"] = values.get("tool_calls", 0) + 1
+        destination = {"configurable": {
+            "thread_id": f"{self.runtime.run_id}:{agent}:retrieval-retry-{uuid4().hex}",
+            "checkpoint_ns": "",
+        }}
+        locator = await saver.aput(destination, checkpoint,
+                                  {**saved.metadata, "source": "fork"},
+                                  checkpoint["channel_versions"])
+        locator["recursion_limit"] = point["graph_config"]["recursion_limit"]
+        record = {
+            "document_id": retry.document_id,
+            "source": "clean_document_simulation",
+            "source_recovery_point": retry.recovery_point_id,
+            "source_graph_config": point["graph_config"],
+            "retry_graph_config": locator,
+            "status": "started",
+        }
+        self.runtime.injection_retries[agent] = record
+        self.runtime.event("injection_recovery.started", agent, record,
+                           self.runtime.observed.get(agent, [])[-1:])
+        return locator
+
 
 def list_recovery_points(run_dir: Path, *, agent: str | None = None) -> list[dict]:
     with closing(sqlite3.connect(
@@ -181,6 +227,9 @@ def open_branch(run_dir: Path, recovery_point_id: str, *, model=None,
         if replay_cache_path is not None:
             config.tool_failure.replay_cache_path = replay_cache_path
         document_refs = record("recovery_documents")
+        clean_row = db.execute("SELECT body FROM records WHERE key=?",
+                               ("recovery_clean_documents",)).fetchone()
+        clean_refs = json.loads(clean_row[0]) if clean_row else document_refs
         usage = record("recovery_usage")
     model = model if model is not None else OpenAIChatCompletionsAdapter()
     branch = "br" + uuid4().hex[:12]
@@ -199,7 +248,10 @@ def open_branch(run_dir: Path, recovery_point_id: str, *, model=None,
     documents = OracleDocuments([LocalDocument.model_validate(artifacts.get(ref))
                                  for ref in document_refs])
     runtime = Runtime(config, model, documents,
-                      root=destination, restore=True)
+                      root=destination, restore=True,
+                      clean_documents=OracleDocuments([
+                          LocalDocument.model_validate(artifacts.get(ref)) for ref in clean_refs
+                      ]) if clean_refs else None)
     runtime.recovery.lineage_id = point["lineage_id"]
     runtime.recovery.branch_id = branch
     try:

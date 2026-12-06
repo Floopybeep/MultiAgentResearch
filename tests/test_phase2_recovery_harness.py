@@ -529,7 +529,8 @@ def test_legacy_config_hash_and_seven_branch_resume(tmp_path, monkeypatch):
     old.pop("output_dir")
     for key in ("mode", "document_ids"):
         old["tool_failure"].pop(key)
-    for key in ("selective_recovery", "distractors", "document_truncation", "document_misrouting"):
+    for key in ("selective_recovery", "distractors", "document_truncation", "document_misrouting",
+                "injection_detection"):
         old.pop(key)
     old["worker_budget_faults"].pop("turn_budget")
     digest = hashlib.sha256(json.dumps({"config": old, "prompts": prompts.hashes(config)},

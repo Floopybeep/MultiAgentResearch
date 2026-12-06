@@ -43,8 +43,11 @@ class ModelCallTimeout(RuntimeError):
 class Runtime:
     def __init__(self, config, model, documents, root: Path | None = None,
                  viewer_root: Path | None = None, *, budget_question_key: str = "",
-                 restore: bool = False):
+                 restore: bool = False, clean_documents=None):
         self.config, self.model, self.documents = config, model, documents
+        self.clean_documents = clean_documents if clean_documents is not None else documents
+        if not self.clean_documents.documents.keys() <= documents.documents.keys():
+            raise ValueError("Clean replacement documents must belong to the question's catalog")
         self.budget_question_key = budget_question_key
         self.document_injection_count = 0
         # Freeze targets in catalog order; slicing caps N at the catalog size.
@@ -58,6 +61,10 @@ class Runtime:
         self.injected_faults: list[dict[str, Any]] = []
         self.model_inputs: dict[str, list[dict[str, Any]]] = {}
         self.verifications: list[dict[str, Any]] = []
+        self.injection_checks: dict[str, dict] = {}
+        self.injection_retries: dict[str, dict] = {}
+        self.quarantined_documents: dict[str, str] = {}
+        self.injection_locks: dict[str, asyncio.Lock] = {}
         self.run_id = uuid4().hex
         now = datetime.now(timezone.utc)
         self.prompt_context = prompts.context(config, now.date().isoformat())
@@ -226,6 +233,10 @@ class Runtime:
                 tool_call_id=call["id"],
                 duration_seconds=time.monotonic() - start,
             )
+            from .injection_detection import RetrievalRetry
+            if isinstance(exc, RetrievalRetry):
+                exc.recovery_point_id = recovery_point
+                raise
             return result
 
     def snapshot_documents(self):
@@ -237,6 +248,12 @@ class Runtime:
             snapshots.append(entry)
         self.event("documents.available", "lead", {"documents": snapshots})
         self.db.record("recovery_documents", [item["artifact_ref"] for item in snapshots])
+        if (self.config.injection_detection.enabled
+                and self.config.injection_detection.retry_with_clean_document):
+            self.db.record("recovery_clean_documents", [
+                self.artifacts.put(self.log.redact(doc.model_dump()))
+                for doc in self.clean_documents.documents.values()
+            ])
         return snapshots
 
     def recovery_snapshot(self):
@@ -248,6 +265,9 @@ class Runtime:
             "document_injection_count": self.document_injection_count,
             "injected_faults": self.injected_faults, "observed": self.observed,
             "model_inputs": self.model_inputs, "verifications": self.verifications,
+            "injection_checks": self.injection_checks,
+            "injection_retries": self.injection_retries,
+            "quarantined_documents": self.quarantined_documents,
             "managed_faults": self.faults.snapshot_state(),
             "replay_cache_batch": self.replay_cache_batch,
             "tool_failures": {
@@ -266,6 +286,9 @@ class Runtime:
         ):
             setattr(self, name, snapshot[name])
         self.faults.restore_state(snapshot.get("managed_faults", {}))
+        self.injection_checks = snapshot.get("injection_checks", {})
+        self.injection_retries = snapshot.get("injection_retries", {})
+        self.quarantined_documents = snapshot.get("quarantined_documents", {})
         self.replay_cache_batch = snapshot.get("replay_cache_batch")
         failure = snapshot["tool_failures"]
         self.tool_failure_state = tool_failures.ToolFailureState(
@@ -333,7 +356,34 @@ class Runtime:
         raise tool_failures.ToolUnavailableError(tool_failures.UNAVAILABLE_MESSAGE)
 
     async def read_document(self, document_id: str, offset: int, *, agent: str = "worker"):
-        return await self.faults.read_document(document_id, offset, agent)
+        from .injection_detection import DocumentQuarantined, inspect_page
+        if self.config.injection_detection.enabled and document_id in self.quarantined_documents:
+            raise DocumentQuarantined(self.quarantined_documents[document_id])
+        retry = self.injection_retries.get(agent)
+        if (self.config.injection_detection.enabled and retry
+                and retry["document_id"] == document_id):
+            # Explicit experiment simulation: an alternate retrieval supplies the
+            # original corpus document. Detection never consults this source.
+            try:
+                page = self.clean_documents.read(document_id, offset, self.config.max_document_chars)
+            except ValueError:
+                reason = "clean_document_unavailable"
+                self.quarantined_documents[document_id] = reason
+                self.event("document.quarantined", agent, {
+                    "document_id": document_id, "reason": reason,
+                })
+                raise DocumentQuarantined(reason) from None
+            self.event("document.replacement_read", agent, {
+                "document_id": document_id, "offset": offset,
+                "source": "clean_document_simulation",
+                "source_recovery_point": retry["source_recovery_point"],
+                "page_ref": self.artifacts.put(self.log.redact(page)),
+            })
+        else:
+            page = await self.faults.read_document(document_id, offset, agent)
+        if self.config.injection_detection.enabled:
+            return await inspect_page(self, page, agent)
+        return page
 
     async def _read_document_legacy(
         self, document_id: str, offset: int, *, agent: str = "worker",

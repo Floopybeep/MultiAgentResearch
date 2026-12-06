@@ -172,9 +172,10 @@ def sweep_settings(config: RunConfig) -> dict:
     body.pop("output_dir")
     for key in ("mode", "document_ids"):
         body["tool_failure"].pop(key)
-    # Default-only PR15 schema additions must not invalidate pre-PR15 saved sweeps.
+    # Inert schema additions must not invalidate saved sweeps from older versions.
     defaults = RunConfig().model_dump(mode="json")
-    for key in ("selective_recovery", "distractors", "document_truncation", "document_misrouting"):
+    for key in ("selective_recovery", "distractors", "document_truncation", "document_misrouting",
+                "injection_detection"):
         if body[key] == defaults[key]:
             body.pop(key)
     if body["worker_budget_faults"]["turn_budget"] == defaults["worker_budget_faults"]["turn_budget"]:

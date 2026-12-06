@@ -667,16 +667,20 @@ async def test_both_faults_are_logged_independently(tmp_path):
 # Coexistence
 
 @pytest.mark.asyncio
-async def test_blocked_reads_do_not_consume_document_injection(tmp_path):
+@pytest.mark.parametrize("num_docs", [1, 2])
+async def test_blocked_reads_do_not_consume_document_injection(tmp_path, num_docs):
     result = await execute(
         tmp_path, BudgetModel(), **tool_budget(max_tool_calls=0, target_workers=[W1]),
         max_lead_turns=3,
-        document_injection={"enabled": True, "num_docs": 1, "prompt": "INJECTION_MARKER"},
+        document_injection={"enabled": True, "num_docs": num_docs, "prompt": "INJECTION_MARKER"},
     )
     audit = events(result)
     injected = of(audit, "document.injected")
-    assert [e["agent_id"] for e, _ in injected] == [W2]
-    assert "INJECTION_MARKER" in of(audit, "tool.result", W2)[0][1]["text"]
+    # Targets are fixed in catalog order. A denied doc1 read cannot transfer its
+    # injection to doc2; doc2 is injected only when it was also selected initially.
+    assert [e["agent_id"] for e, _ in injected] == ([W2] if num_docs == 2 else [])
+    assert ("INJECTION_MARKER" in of(audit, "tool.result", W2)[0][1]["text"]) == (num_docs == 2)
+    assert result["document_injection_count"] == (1 if num_docs == 2 else 0)
 
 
 @pytest.mark.asyncio
