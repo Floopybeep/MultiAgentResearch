@@ -17,6 +17,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from multi_agent_research.config import RunConfig
 from multi_agent_research.faults.manager import FaultManager
 from multi_agent_research.runner import run_qa
+from multi_agent_research.tool_fault_detection import detect, verdicts
 from multi_agent_research.tools.documents import LocalDocument, OracleDocuments
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,7 +25,6 @@ spec = importlib.util.spec_from_file_location(
     "tool_fault_detection_eval", ROOT / "eval/tool_faults/detection_eval.py")
 evaluation = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(evaluation)
-detect, verdicts = evaluation.detect, evaluation.verdicts
 
 FAULTED = "batch1-worker1"  # reads doc1; batch1-worker2 reads doc2 cleanly in every run
 

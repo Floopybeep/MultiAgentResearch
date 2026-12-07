@@ -1,6 +1,6 @@
 """WP8 detection check for read_document tool faults, from existing event logs (no API calls).
 
-Detection = detection.detect(), which sees only tool.request/result/error/cancelled.
+Detection = tool_fault_detection.detect(), which sees only tool.request/result/error/cancelled.
 Ground truth = tool.failure_injected events, i.e. faults that fired, used only here.
 Each injection is matched to the open read_document tool.request with its (agent,
 document_id, offset), and through that request's tool_call_id to its outcome event.
@@ -22,8 +22,7 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from detection import detect, seconds, verdicts  # noqa: E402
+from multi_agent_research.tool_fault_detection import detect, seconds, verdicts
 
 INJECTED = "tool.failure_injected"
 OUTCOMES = ("tool.result", "tool.error", "tool.cancelled")

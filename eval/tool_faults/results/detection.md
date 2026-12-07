@@ -4,7 +4,7 @@ Phase 2 recovery is triggered by the oracle: `graphs/research.py` (`finish_node`
 `runtime.injected_faults` holds a `tool.failure_injected`. This check asks whether the same faults can be
 found from observable execution traces alone.
 
-The detector (`eval/tool_faults/detection.py`) reads only `tool.request`, `tool.result`, `tool.error` and
+The detector (`src/multi_agent_research/tool_fault_detection.py`) reads only `tool.request`, `tool.result`, `tool.error` and
 `tool.cancelled`. Every other event type, including `tool.failure_injected`, is dropped before any field is
 read. The detector works one event at a time, so its verdict on event E uses only E and earlier events. It
 has two signal classes, reported separately:
@@ -156,7 +156,7 @@ sample, so they are not pooled into the precision figures above.
 
 ```bash
 cd runs
-python ../eval/tool_faults/detection_eval.py \
+uv run python ../eval/tool_faults/detection_eval.py \
     tier1=tier1 tier2-s0=tier2-s0 tier2-s1=tier2-s1 tier2-s2=tier2-s2 tier3=tier3 tier4=tier4 \
     sweep5=sweep5 phase2=phase2-tool-recovery phase2-smoke=phase2-smoke faults-sanity=faults-sanity \
     faults-smoke=faults-smoke pilot=pilot pilot2=pilot2 \
