@@ -530,12 +530,16 @@ def test_legacy_config_hash_and_seven_branch_resume(tmp_path, monkeypatch):
     for key in ("mode", "document_ids"):
         old["tool_failure"].pop(key)
     for key in ("selective_recovery", "distractors", "document_truncation", "document_misrouting",
-                "injection_detection"):
+                "injection_detection", "integrity_detection"):
         old.pop(key)
     old["worker_budget_faults"].pop("turn_budget")
     digest = hashlib.sha256(json.dumps({"config": old, "prompts": prompts.hashes(config)},
                                       sort_keys=True).encode()).hexdigest()
     assert harness.config_hash(config) == digest
+    # Enabling the new gate remains a real experiment change.
+    enabled = config.model_copy(deep=True)
+    enabled.integrity_detection.enabled = True
+    assert harness.config_hash(enabled) != digest
     with monkeypatch.context() as patch:
         patch.setattr(harness, "STRATEGIES", harness.LEGACY_STRATEGIES)
         assert execute(args, ScriptedModel()) == 0

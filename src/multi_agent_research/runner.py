@@ -171,6 +171,7 @@ async def _run_attempt(
         answer=state.get("answer"), grade=grade, correct=grade.get("correct") if grade else None,
         worker_results=state.get("results", {}), verifications=runtime.verifications,
         injection_checks=runtime.injection_checks,
+        integrity_checks=runtime.integrity_checks,
         injection_retries=runtime.injection_retries,
         quarantined_documents=runtime.quarantined_documents,
         usage=runtime.usage.as_dict(),

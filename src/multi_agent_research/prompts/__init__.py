@@ -53,4 +53,7 @@ def hashes(config=None, *, include_verifier: bool = False):
     if config is not None and config.injection_detection.enabled:
         from ..injection_detection import PROMPT
         result["injection_detector"] = hashlib.sha256(PROMPT.encode()).hexdigest()
+    if config is not None and config.integrity_detection.enabled:
+        from ..integrity_detection import PROMPT as INTEGRITY_PROMPT
+        result["integrity_detector"] = hashlib.sha256(INTEGRITY_PROMPT.encode()).hexdigest()
     return result

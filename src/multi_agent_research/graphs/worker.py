@@ -152,7 +152,7 @@ async def run_worker(runtime, agent, prompt, checkpointer, *, document_id: str):
         runtime.observed.get(agent, []).copy(),
     )
     if quarantine_reason := (runtime.quarantined_documents.get(document_id)
-                             if runtime.config.injection_detection.enabled else None):
+                             if runtime.config.document_gate else None):
         result = WorkerResult(assignment_id=agent, status="failed", stop_reason=quarantine_reason)
         runtime.event("worker.finished", agent, result.model_dump(),
                       runtime.observed[agent].copy(),
