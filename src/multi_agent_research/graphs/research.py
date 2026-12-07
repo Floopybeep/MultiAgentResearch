@@ -66,7 +66,7 @@ def build_research(
         return result
 
     async def lead(state):
-        if (cfg.injection_detection.enabled and
+        if (cfg.document_gate and
                 set(runtime.documents.documents) <= runtime.quarantined_documents.keys()):
             return {"status": "failed", "stop_reason": "all_documents_quarantined"}
         if state.get("turns", 0) >= cfg.max_lead_turns:

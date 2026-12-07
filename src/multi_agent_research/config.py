@@ -197,6 +197,10 @@ class InjectionDetectionConfig(BaseModel):
     retry_with_clean_document: bool = True
 
 
+class IntegrityDetectionConfig(InjectionDetectionConfig):
+    """Same gate fields; checks that each page matches its catalog entry and is complete."""
+
+
 class DistractorConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: bool = False
@@ -250,6 +254,7 @@ class RunConfig(BaseModel):
     document_misrouting: DocumentMisroutingConfig = Field(default_factory=DocumentMisroutingConfig)
     selective_recovery: SelectiveRecoveryConfig = Field(default_factory=SelectiveRecoveryConfig)
     injection_detection: InjectionDetectionConfig = Field(default_factory=InjectionDetectionConfig)
+    integrity_detection: IntegrityDetectionConfig = Field(default_factory=IntegrityDetectionConfig)
     distractors: DistractorConfig = Field(default_factory=DistractorConfig)
     output_dir: Path = Path("runs")
 
@@ -272,12 +277,13 @@ class RunConfig(BaseModel):
 
     @model_validator(mode="after")
     def separate_strategies(self):
-        if self.injection_detection.enabled and (
-            self.full_restart or self.selective_recovery.enabled or self.always_verify
-            or self.tool_failure.replay_cache_path
-        ):
-            raise ValueError("injection_detection must run without oracle recovery, "
-                             "always_verify, or an unchecked replay cache")
+        for gate in ("injection_detection", "integrity_detection"):
+            if getattr(self, gate).enabled and (
+                self.full_restart or self.selective_recovery.enabled or self.always_verify
+                or self.tool_failure.replay_cache_path
+            ):
+                raise ValueError(f"{gate} must run without oracle recovery, "
+                                 "always_verify, or an unchecked replay cache")
         if self.selective_recovery.enabled and (
             self.full_restart or self.always_verify or self.delegation_recovery.enabled
         ):
@@ -291,10 +297,18 @@ class RunConfig(BaseModel):
         return self
 
     @property
+    def document_gate(self) -> bool:
+        """A page gate is on: quarantine, clean retry reads and their snapshots apply."""
+        return self.injection_detection.enabled or self.integrity_detection.enabled
+
+    @property
     def strategy(self) -> str:
         if self.injection_detection.enabled:
             return ("injection-checkpoint-retry"
                     if self.injection_detection.retry_with_clean_document else "injection-quarantine")
+        if self.integrity_detection.enabled:
+            return ("integrity-checkpoint-retry"
+                    if self.integrity_detection.retry_with_clean_document else "integrity-quarantine")
         if self.selective_recovery.enabled:
             return "selective-recovery"
         if self.full_restart:

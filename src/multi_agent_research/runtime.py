@@ -62,6 +62,7 @@ class Runtime:
         self.model_inputs: dict[str, list[dict[str, Any]]] = {}
         self.verifications: list[dict[str, Any]] = []
         self.injection_checks: dict[str, dict] = {}
+        self.integrity_checks: dict[str, dict] = {}
         self.injection_retries: dict[str, dict] = {}
         self.quarantined_documents: dict[str, str] = {}
         self.injection_locks: dict[str, asyncio.Lock] = {}
@@ -248,8 +249,8 @@ class Runtime:
             snapshots.append(entry)
         self.event("documents.available", "lead", {"documents": snapshots})
         self.db.record("recovery_documents", [item["artifact_ref"] for item in snapshots])
-        if (self.config.injection_detection.enabled
-                and self.config.injection_detection.retry_with_clean_document):
+        if any(gate.enabled and gate.retry_with_clean_document for gate in (
+                self.config.injection_detection, self.config.integrity_detection)):
             self.db.record("recovery_clean_documents", [
                 self.artifacts.put(self.log.redact(doc.model_dump()))
                 for doc in self.clean_documents.documents.values()
@@ -266,6 +267,7 @@ class Runtime:
             "injected_faults": self.injected_faults, "observed": self.observed,
             "model_inputs": self.model_inputs, "verifications": self.verifications,
             "injection_checks": self.injection_checks,
+            "integrity_checks": self.integrity_checks,
             "injection_retries": self.injection_retries,
             "quarantined_documents": self.quarantined_documents,
             "managed_faults": self.faults.snapshot_state(),
@@ -287,6 +289,7 @@ class Runtime:
             setattr(self, name, snapshot[name])
         self.faults.restore_state(snapshot.get("managed_faults", {}))
         self.injection_checks = snapshot.get("injection_checks", {})
+        self.integrity_checks = snapshot.get("integrity_checks", {})
         self.injection_retries = snapshot.get("injection_retries", {})
         self.quarantined_documents = snapshot.get("quarantined_documents", {})
         self.replay_cache_batch = snapshot.get("replay_cache_batch")
@@ -356,11 +359,12 @@ class Runtime:
         raise tool_failures.ToolUnavailableError(tool_failures.UNAVAILABLE_MESSAGE)
 
     async def read_document(self, document_id: str, offset: int, *, agent: str = "worker"):
+        from . import integrity_detection
         from .injection_detection import DocumentQuarantined, inspect_page
-        if self.config.injection_detection.enabled and document_id in self.quarantined_documents:
+        if self.config.document_gate and document_id in self.quarantined_documents:
             raise DocumentQuarantined(self.quarantined_documents[document_id])
         retry = self.injection_retries.get(agent)
-        if (self.config.injection_detection.enabled and retry
+        if (self.config.document_gate and retry
                 and retry["document_id"] == document_id):
             # Explicit experiment simulation: an alternate retrieval supplies the
             # original corpus document. Detection never consults this source.
@@ -382,7 +386,9 @@ class Runtime:
         else:
             page = await self.faults.read_document(document_id, offset, agent)
         if self.config.injection_detection.enabled:
-            return await inspect_page(self, page, agent)
+            page = await inspect_page(self, page, agent)
+        if self.config.integrity_detection.enabled:
+            page = await integrity_detection.inspect_page(self, page, agent)
         return page
 
     async def _read_document_legacy(

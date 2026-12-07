@@ -389,3 +389,17 @@ With the option false, the fallback quarantines the affected document immediatel
 Repeated detection of the replacement, a missing replacement, or a verifier error
 also withholds evidence and stops the Worker. This setting is independent of
 `document_injection.enabled`: attacks need not come from the test injector.
+
+## Automatic document-integrity gate
+
+`integrity_detection` has the same fields and the same checkpoint retry, clean source,
+quarantine and one-retry-per-assignment budget as `injection_detection`, but asks a
+different question: does the page match the catalog entry the Worker requested, and is
+the document complete? The verifier sees that catalog entry and the returned page, and
+must answer exactly `INTACT`, `MISMATCHED` or `INCOMPLETE`. Both gates can run together;
+the injection gate checks each page first. Retries are recorded as `injection_recovery.*`
+events, preceded by the `integrity_detection.checked` event that triggered them. See
+`integrity-detection.yaml`, which enables `document_misrouting`; switch to
+`document_truncation` by swapping their `enabled` values. Test the faults separately: on the
+same document, truncation rebuilds the page from the original article and overwrites
+misrouted text.

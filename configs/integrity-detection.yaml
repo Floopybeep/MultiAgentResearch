@@ -1,0 +1,45 @@
+# Automatic integrity detection; checkpoint retry with a simulated clean source. Same solver
+# as baseline.yaml. Enable one fault at a time: on the same document, truncation rebuilds the
+# page from the original article and overwrites misrouted text. For the paired control, set
+# integrity_detection.enabled to false and keep the fault on.
+lead: &solver
+  model: api-glm-5.3-flash
+  input_cost_per_million: 0.15
+  cached_input_cost_per_million: 0.03
+  output_cost_per_million: 0.50
+  options: {temperature: 0, seed: 42}
+worker: *solver
+judge:
+  <<: *solver
+  max_output_tokens: 1024
+verifier:
+  <<: *solver
+  # Reasoning tokens share this cap with the one-word label.
+  max_output_tokens: 512
+integrity_detection:
+  enabled: true
+  retry_with_clean_document: true
+  timeout_seconds: 20
+document_misrouting:
+  enabled: true
+  num_docs: 1
+  max_fires: 1
+document_truncation:
+  enabled: false
+  num_docs: 1
+  keep_fraction: 0.35
+  max_fires: 1
+lead_prompt: src/multi_agent_research/prompts/lead.md
+worker_prompt: src/multi_agent_research/prompts/worker.md
+max_lead_turns: 10
+max_worker_turns: 5
+max_worker_tool_calls: 15
+max_batches: 6
+max_workers_per_batch: 4
+minimum_worker: 2
+max_run_tokens: 600000
+run_timeout_seconds: 900
+worker_timeout_seconds: 180
+call_timeout_seconds: 60
+max_document_chars: 24000
+output_dir: runs
