@@ -70,6 +70,8 @@ Compare each arm against the clean control, never against each other.
 | `audit_control_config.py` | is the clean control config-matched by record? → `control_config_audit.json` |
 | `phase2_recovery.py` | Phase 2 sweep: six recovery strategies per (question, mode) cell, one shared source attempt; dry run unless `--execute --max-spend` |
 | `phase2_report.py` | Phase 2 rows → `results/phase2_recovery.{csv,md}`; no model calls |
+| `detection.py` | WP8 detector: flags read_document faults from tool events alone, never the injection events |
+| `detection_eval.py` | WP8 scoring of `detection.py` against fired injections → `results/detection.{csv,md}`; no model calls |
 | `targets_section6.tsv`, `targets_tier3_variance.tsv`, `targets_tier4.tsv` | per-tier targets |
 | `prereg_sweep.json` | NOT_EXERCISED prediction, recorded before §5 ran |
 
