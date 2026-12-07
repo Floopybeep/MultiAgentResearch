@@ -70,18 +70,21 @@ worker_budget_faults:
     budget_scope: per_call
     target_workers: []
     seed: 42
+    persistent: false  # true: recovery slots inherit this worker's fault decision
   tool_call_budget:
     enabled: false
     probability: 1.0
     max_tool_calls: 1  # Reads, failed calls and complete_task all count.
     target_workers: []
     seed: 42
+    persistent: false
   turn_budget: # added via PR15, limits selected workers' model turns
     enabled: false # added via PR15, enables the injected turn budget
     max_turns: 1 # added via PR15, sets model turns allowed before exhaustion
     probability: 1.0 # added via PR15, selects workers with the existing seeded rule
     target_workers: [] # added via PR15, restricts assignment IDs; empty means all
     seed: 42 # added via PR15, makes worker selection reproducible
+    persistent: false
 
 document_misrouting: # added via PR15, configures wrong-article responses
   enabled: false # added via PR15, enables document misrouting
@@ -96,6 +99,14 @@ document_truncation: # added via PR15, configures silently shortened documents
   num_docs: 1 # added via PR15, targets N documents whose reads reach the cut
   keep_fraction: 0.35 # added via PR15, sets the approximate fraction retained
   max_fires: 1 # added via PR15, caps truncated responses per targeted document
+
+# Online recovery of budget-exhausted workers (off by default). Triggered by the worker's
+# own budget_exhausted status, not by fault events. The assignment moves to slot
+# batchN-workerM-rK in the same batch; the Lead receives one result.
+worker_recovery:
+  enabled: false
+  resume_from: last_checkpoint  # last_checkpoint: continue before the failing step; start: rerun
+  max_attempts: 1               # recovery slots per assignment (1-3)
 
 selective_recovery: # added via PR15, replays affected batches using healthy results
   enabled: false # added via PR15, enables one automatic fault-free replay

@@ -6,6 +6,7 @@ Selection is independent for each fault and independent of async completion orde
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -34,8 +35,14 @@ def model_visible(delivery: dict[str, Any]) -> dict[str, Any]:
     return {**delivery, "stop_reason": reason} if reason else delivery
 
 
+RECOVERY_SLOT = re.compile(r"(batch[1-9]\d*-worker[1-9]\d*)-r[1-9]\d*")
+
+
 def select_fault(config: WorkerFaultSelectionConfig, fault_type: str,
                  question_key: str, assignment_id: str) -> dict[str, Any]:
+    slot = RECOVERY_SLOT.fullmatch(assignment_id)
+    if slot and config.persistent:
+        assignment_id = slot[1]
     key = json.dumps([config.seed, fault_type, question_key, assignment_id])
     digest = hashlib.sha256(key.encode()).digest()
     draw = (int.from_bytes(digest[:8], "big") >> 11) / 2**53

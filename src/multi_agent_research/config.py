@@ -61,6 +61,9 @@ class WorkerFaultSelectionConfig(BaseModel):
     probability: float = Field(default=1.0, ge=0, le=1)
     target_workers: list[str] = Field(default_factory=list)
     seed: int = 42
+    # Recovery slots (batchN-workerM-rK) normally draw their own fault decision. Persistent:
+    # they inherit their source slot's decision, so the fault follows the task.
+    persistent: bool = False
 
     @field_validator("target_workers")
     @classmethod
@@ -188,6 +191,22 @@ class SelectiveRecoveryConfig(BaseModel):
     detect_after: int = Field(default=0, ge=0)
 
 
+class WorkerRecoveryConfig(BaseModel):
+    """Online recovery of budget-exhausted workers, off by default.
+
+    Triggered by the worker's own observable status (budget_exhausted), never by fault
+    events. The task moves to a new worker slot inside the same batch, before delivery.
+    last_checkpoint: resume from the state before the failing step, keeping the
+    conversation, reads and spent counters (no budget beyond one worker envelope).
+    start: rerun the assignment from scratch with a fresh envelope.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = False
+    resume_from: Literal["last_checkpoint", "start"] = "last_checkpoint"
+    max_attempts: int = Field(default=1, ge=1, le=3)
+
+
 class InjectionDetectionConfig(BaseModel):
     """Non-oracle document gate; uses the existing verifier model and usage ledger."""
 
@@ -249,6 +268,7 @@ class RunConfig(BaseModel):
     document_truncation: DocumentTruncationConfig = Field(default_factory=DocumentTruncationConfig)
     document_misrouting: DocumentMisroutingConfig = Field(default_factory=DocumentMisroutingConfig)
     selective_recovery: SelectiveRecoveryConfig = Field(default_factory=SelectiveRecoveryConfig)
+    worker_recovery: WorkerRecoveryConfig = Field(default_factory=WorkerRecoveryConfig)
     injection_detection: InjectionDetectionConfig = Field(default_factory=InjectionDetectionConfig)
     distractors: DistractorConfig = Field(default_factory=DistractorConfig)
     output_dir: Path = Path("runs")
@@ -282,6 +302,11 @@ class RunConfig(BaseModel):
             self.full_restart or self.always_verify or self.delegation_recovery.enabled
         ):
             raise ValueError("selective_recovery must be used without other recovery strategies")
+        if self.worker_recovery.enabled and (
+            self.full_restart or self.selective_recovery.enabled
+        ):
+            raise ValueError("worker_recovery must be used without full_restart or "
+                             "selective_recovery")
         if self.full_restart and self.always_verify:
             raise ValueError("full_restart and always_verify are mutually exclusive")
         # Off under full_restart and always_verify: those strategies measure their own
@@ -301,6 +326,8 @@ class RunConfig(BaseModel):
             return "full-restart"
         if self.always_verify:
             return "always-verify"
+        if self.worker_recovery.enabled:
+            return f"worker-recovery-{self.worker_recovery.resume_from.replace('_', '-')}"
         return "delegation-recovery" if self.delegation_recovery.enabled else "baseline"
 
     @classmethod
