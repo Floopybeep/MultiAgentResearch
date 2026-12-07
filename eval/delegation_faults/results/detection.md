@@ -74,3 +74,6 @@ python ../eval/delegation_faults/detection_eval.py \
 
 `results/detection.csv` is the script output. The last column, `median_dispatch_to_recovery_s`,
 is the offset from `worker.started` to `result.retrieved` (180.01 s for result drop).
+The evaluator reports the number of inspected attempt databases for each input on stderr.
+Missing inputs, missing event payloads, and invalid assignment IDs fail with a nonzero exit
+status and no CSV output, so incomplete inputs cannot silently produce a partial report.

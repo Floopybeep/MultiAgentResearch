@@ -4,8 +4,14 @@ Ground truth = injection events (connection.dropped, result.timed_out).
 Detection = recovery events (delegation.retried, result.retrieved) for the same assignment.
 Usage: python detection_eval.py LABEL=RUN_DIR [LABEL=RUN_DIR ...]
 """
-import glob, json, os, sqlite3, statistics, sys
+import csv
+import json
+import sqlite3
+import statistics
+import sys
+from contextlib import closing
 from datetime import datetime
+from pathlib import Path
 
 PAIR = {"connection.dropped": "delegation.retried", "result.timed_out": "result.retrieved"}
 REC = set(PAIR.values())
@@ -16,27 +22,41 @@ def ts(s):
 
 
 def load(db):
-    d = os.path.dirname(db)
+    db = Path(db)
     out = []
-    for (b,) in sqlite3.connect(db).execute("select body from events order by sequence"):
-        e = json.loads(b)
-        if e["event_type"] in PAIR or e["event_type"] in REC or e["event_type"] == "worker.started":
-            p = os.path.join(d, "artifacts", e["payload_ref"] + ".json")
-            e["payload"] = json.load(open(p)) if os.path.exists(p) else {}
-            out.append(e)
+    with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as connection:
+        for (b,) in connection.execute("select body from events order by sequence"):
+            e = json.loads(b)
+            if e["event_type"] in PAIR or e["event_type"] in REC:
+                p = db.parent / "artifacts" / (e["payload_ref"] + ".json")
+                e["payload"] = json.loads(p.read_text(encoding="utf-8"))
+                aid = e["payload"].get("assignment_id") if isinstance(e["payload"], dict) else None
+                if not isinstance(aid, str) or not aid.strip():
+                    raise ValueError(f"Missing or invalid assignment_id in {p}")
+                out.append(e)
+            elif e["event_type"] == "worker.started":
+                out.append(e)
     return out
 
 
 def main(args):
-    print("run,fault,injections,detected,recall,false_positives,median_gap_s,max_gap_s,median_dispatch_to_recovery_s")
+    if not args:
+        raise ValueError("Usage: detection_eval.py LABEL=RUN_DIR [LABEL=RUN_DIR ...]")
+    rows = []
     for a in args:
         label, root = a.split("=", 1)
+        if not label or not root:
+            raise ValueError("Each input requires a nonempty LABEL=RUN_DIR")
+        databases = sorted(Path(root).glob("*/questions/*/attempt-*/events.sqlite"))
+        if not databases:
+            raise ValueError(f"{label}: no attempt databases found under {root}")
+        attempts = [load(db) for db in databases]
+        print(f"{label}: inspected {len(attempts)} attempt database(s)", file=sys.stderr)
         for inj_t, rec_t in PAIR.items():
             inj = det = fp = 0
             gaps = []
             offs = []
-            for db in glob.glob(os.path.join(root, "*/questions/*/attempt-*/events.sqlite")):
-                ev = load(db)
+            for ev in attempts:
                 injs = [e for e in ev if e["event_type"] == inj_t]
                 recs = [e for e in ev if e["event_type"] == rec_t]
                 used = set()
@@ -58,7 +78,17 @@ def main(args):
                 med = f"{statistics.median(gaps):.2f}" if gaps else ""
                 mx = f"{max(gaps):.2f}" if gaps else ""
                 off = f"{statistics.median(offs):.2f}" if offs else ""
-                print(f"{label},{inj_t},{inj},{det},{rc},{fp},{med},{mx},{off}")
+                rows.append((label, inj_t, inj, det, rc, fp, med, mx, off))
+    # Emit a report only after every requested input has been validated.
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    writer.writerow(("run", "fault", "injections", "detected", "recall", "false_positives",
+                     "median_gap_s", "max_gap_s", "median_dispatch_to_recovery_s"))
+    writer.writerows(rows)
 
 
-main(sys.argv[1:])
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        print(f"Detection evaluation failed: {exc}", file=sys.stderr)
+        sys.exit(1)
