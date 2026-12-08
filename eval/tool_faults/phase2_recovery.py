@@ -15,6 +15,10 @@ Usage, from the repository root:
     uv run python eval/tool_faults/phase2_recovery.py                    # plan, no calls
     uv run python eval/tool_faults/phase2_recovery.py --execute --max-spend 3
     uv run python eval/tool_faults/phase2_report.py                      # tables
+
+WP9 reruns one strategy with the detector-driven trigger, into its own --out:
+    uv run python eval/tool_faults/phase2_recovery.py --interrupt-on-fault detected \
+        --strategies worker_recovery --out runs/phase2-tool-recovery-detected
 """
 
 import argparse
@@ -144,8 +148,12 @@ def estimate(basis, question_id: str, mode: str) -> dict[str, float]:
                                  for name in STRATEGIES}}
 
 
-def cell_config(base: RunConfig, mode: str, document_id: str, output_dir) -> RunConfig:
+def cell_config(base: RunConfig, mode: str, document_id: str, output_dir,
+                interrupt: str = "batch") -> RunConfig:
     """The source attempt's config: Phase 1 single-document denial, stopped at the batch.
+
+    `interrupt` picks the stop trigger: "batch" (oracle, the Phase 2 default) or
+    "detected" (WP9). It is part of the config hash, so the two never share an --out.
 
     Every other owner's fault is off (the full-restart clean config does exactly that),
     because the strategies replay one tool-faulted batch and would carry anything else
@@ -156,7 +164,7 @@ def cell_config(base: RunConfig, mode: str, document_id: str, output_dir) -> Run
     config = _build_clean_restart_config(base).model_dump(mode="json")
     config["tool_failure"] = {
         **base.tool_failure.model_dump(mode="json"), "enabled": True, "mode": mode,
-        "document_ids": [document_id], "offsets": [], "interrupt_on_fault": "batch",
+        "document_ids": [document_id], "offsets": [], "interrupt_on_fault": interrupt,
         "replay_cache_path": None,
     }
     config["delegation_recovery"]["enabled"] = False
@@ -490,7 +498,8 @@ def skipped_row(name, source, digest, reason):
 # ---- sweep ----------------------------------------------------------------------------
 
 
-async def sweep(cells, *, base, model, out, basis, corpus_dir, max_spend, force, log=print):
+async def sweep(cells, *, base, model, out, basis, corpus_dir, max_spend, force, log=print,
+                interrupt="batch"):
     """Run every unrecorded unit of `cells`; raise SpendCapReached before overspending.
 
     Units are recorded as they finish, so stopping at any point, the cap included,
@@ -528,7 +537,7 @@ async def sweep(cells, *, base, model, out, basis, corpus_dir, max_spend, force,
         if source is not None and len(done) == len(STRATEGIES):
             summary["skipped"] += 1
             continue
-        config = cell_config(base, mode, cell["document_id"], out)
+        config = cell_config(base, mode, cell["document_id"], out, interrupt)
         digest = config_hash(config)
         if source is None:
             guard(cell, "source")
@@ -570,7 +579,8 @@ def _money(tokens, rate) -> float:
 def print_plan(cells, rows, *, base, basis, args, out=None):
     out = out or sys.stdout  # looked up per call, so redirected stdout is honoured
     rate = basis["usd_per_million"]
-    config = cell_config(base, cells[0]["mode"], cells[0]["document_id"], args.out)
+    config = cell_config(base, cells[0]["mode"], cells[0]["document_id"], args.out,
+                         getattr(args, "interrupt_on_fault", "batch"))
     roles = {role: getattr(config, role) for role in ("lead", "worker", "judge")}
     width = len(STRATEGIES)
     print(f"Phase 2 tool-fault recovery sweep: {'EXECUTE' if args.execute else 'DRY RUN'}"
@@ -649,7 +659,8 @@ def write_meta(out, cells, base, basis, args):
     An existing meta.json from a different configuration is refused: rows recorded
     under two configurations would be averaged together by the report.
     """
-    config = cell_config(base, cells[0]["mode"], cells[0]["document_id"], out)
+    config = cell_config(base, cells[0]["mode"], cells[0]["document_id"], out,
+                         getattr(args, "interrupt_on_fault", "batch"))
     digest = config_hash(config)
     path = out / "meta.json"
     meta = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
@@ -703,6 +714,11 @@ def parse_args(argv):
     parser.add_argument("--basis", type=Path, default=DEFAULT_BASIS)
     parser.add_argument("--corpus-dir", type=Path, default=Path("corpus"))
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--interrupt-on-fault", choices=("batch", "detected"), default="batch",
+                        help="Source-attempt stop trigger: the oracle (batch) or the WP8 "
+                             "detector (detected). Changes the config hash; use a new --out")
+    parser.add_argument("--strategies", nargs="+", choices=list(STRATEGIES),
+                        help="Run only these strategies (default: all)")
     args = parser.parse_args(argv)
     if args.execute and args.max_spend is None:
         parser.error("--execute requires --max-spend DOLLARS; the sweep spends real API budget")
@@ -713,7 +729,20 @@ def parse_args(argv):
 
 def main(argv=None, *, model=None) -> int:
     """`model` is for tests; --execute without one uses the live endpoint adapter."""
+    global STRATEGIES
     args = parse_args(argv)
+    if not args.strategies:
+        return _main(args, model)
+    # Every helper reads the module registry, so narrow it for this invocation only.
+    every = STRATEGIES
+    STRATEGIES = {name: every[name] for name in every if name in args.strategies}
+    try:
+        return _main(args, model)
+    finally:
+        STRATEGIES = every
+
+
+def _main(args, model) -> int:
     base = RunConfig.load(args.config)
     question_ids = read_question_ids(args.questions)
     if args.question_ids:
@@ -735,7 +764,7 @@ def main(argv=None, *, model=None) -> int:
     try:
         summary = asyncio.run(sweep(cells, base=base, model=model, out=args.out, basis=basis,
                                     corpus_dir=args.corpus_dir, max_spend=args.max_spend,
-                                    force=args.force))
+                                    force=args.force, interrupt=args.interrupt_on_fault))
     except SpendCapReached as exc:
         print(f"\nSPEND CAP: {exc}. Completed units are recorded in "
               f"{args.out / 'rows.jsonl'}; rerun to resume.", file=sys.stderr)

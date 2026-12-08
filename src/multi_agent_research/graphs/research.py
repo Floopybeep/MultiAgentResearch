@@ -21,6 +21,7 @@ from ..schemas import (
     run_blocking_subagent,
     submit_answer,
 )
+from ..tool_fault_detection import fault_detected
 from ..verification import verify_boundary
 from .worker import run_worker
 
@@ -59,9 +60,17 @@ def build_research(
         # Stop at a tool fault without committing to a restart, so selective recovery can
         # branch from the interrupted attempt. Narrowed to this fault class: injected_faults
         # is run-global and also collects other owners' injections.
-        if (cfg.tool_failure.interrupt_on_fault != "never" and runtime.attempt_number == 1
+        if (cfg.tool_failure.interrupt_on_fault == "batch" and runtime.attempt_number == 1
                 and any(f["event_type"] == "tool.failure_injected"
                         for f in runtime.injected_faults)):
+            return {**result, "status": "interrupted", "stop_reason": "fault_injected"}
+        # "detected": the same stop at the same node, triggered by WP8's detector over this
+        # run's own logged tool events. It never reads injected_faults, and the detector's
+        # OBSERVED whitelist drops tool.failure_injected. stop_reason is kept identical so
+        # the two triggers are directly comparable and feed the same recovery strategies.
+        if (cfg.tool_failure.interrupt_on_fault == "detected" and runtime.attempt_number == 1
+                and fault_detected(runtime.db.connection, runtime.artifacts, runtime.run_id,
+                                   cfg.call_timeout_seconds)):
             return {**result, "status": "interrupted", "stop_reason": "fault_injected"}
         return result
 

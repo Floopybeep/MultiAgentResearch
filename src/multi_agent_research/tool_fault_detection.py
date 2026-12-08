@@ -18,13 +18,18 @@ Two signal classes, kept separate:
   flight, never flagged. Cancellation is asyncio teardown from an enclosing deadline
   (worker, run or recovery replay) and carries no error and no duration of its own.
   The run logs give no basis for telling a cancelled faulty read from a cancelled
-  healthy one (see results/detection.md), so it stays unresolved.
+  healthy one (see eval/tool_faults/results/detection.md), so it stays unresolved.
 
 Every other read_document error is not flagged: PermissionError (unassigned document),
 ValueError (offset out of range), ValidationError (bad arguments), OSError,
 DocumentQuarantined, and a TimeoutError raised before the tool deadline.
+
+The same detect() also runs live (WP9): fault_detected() is the runtime trigger behind
+tool_failure.interrupt_on_fault="detected". It reads the running attempt's own log and
+hands it to detect() unchanged, so offline evaluation and the live trigger share one rule.
 """
 
+import json
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -104,3 +109,34 @@ def verdicts(signals: list[Signal]) -> dict[tuple[str, str], dict]:
         if signal.flagged and entry["first"] is None:
             entry["status"], entry["first"] = "flagged", signal
     return out
+
+
+def run_events(connection, artifacts, run_id: str) -> list[dict]:
+    """One run's events in log order, shaped as detect() takes them, from a live log.
+
+    Payloads are resolved for OBSERVED types only. Every other event, including
+    tool.failure_injected, keeps payload None, and detect() drops it on event_type
+    before reading any other field. Filtering on run_id matters in recover() branches:
+    their log starts as a copy of the source attempt's, whose events lie after the
+    branch's checkpoint and so must not count.
+    """
+    rows = connection.execute(
+        "SELECT body FROM events WHERE json_extract(body, '$.run_id') = ? ORDER BY sequence",
+        (run_id,),
+    ).fetchall()
+    events = []
+    for (body,) in rows:
+        event = json.loads(body)
+        event["payload"] = (artifacts.get(event["payload_ref"])
+                            if event["event_type"] in OBSERVED else None)
+        events.append(event)
+    return events
+
+
+def fault_detected(connection, artifacts, run_id: str, call_timeout_seconds: float) -> bool:
+    """Runtime trigger: has detect() flagged any read_document outcome in this run yet?
+
+    A cancellation alone does not trigger it: cancelled signals are never flagged.
+    """
+    events = run_events(connection, artifacts, run_id)
+    return any(signal.flagged for signal in detect(events, call_timeout_seconds))

@@ -107,7 +107,9 @@ class ToolFailureConfig(BaseModel):
     seed: int = 0
     allow_total_denial: bool = False
     # "batch": let the faulted batch join, then stop the run before the Lead reassesses.
-    interrupt_on_fault: Literal["never", "batch"] = "never"
+    # "detected": the same stop, triggered by tool_fault_detection over this run's
+    # observable tool events instead of by the injector's oracle events (WP9).
+    interrupt_on_fault: Literal["never", "batch", "detected"] = "never"
     # selective.write_cache output; matching assignments reuse their result, not rerun.
     replay_cache_path: str | None = None
 

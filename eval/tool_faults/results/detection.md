@@ -171,3 +171,11 @@ uv run python ../eval/tool_faults/detection_eval.py \
 cancellation cause breakdowns on stderr. It exits nonzero with no CSV if an injection cannot be matched to
 exactly one request, has no outcome, or disagrees with its parent pointer or the configured mode. The
 constructed negatives run with `uv run pytest tests/test_tool_fault_detection.py`.
+
+## Detection-triggered recovery
+
+WP9 puts this detector in the run loop. `tool_failure.interrupt_on_fault: detected` stops a run
+when `detect()` flags a read in the run's own log, instead of when `tool.failure_injected` appears.
+The method, the offline equivalence result, the pre-registered tolerance and the live comparison
+against the oracle-triggered Phase 2 numbers are in `detection_triggered_recovery.md`. They are kept
+separate because this file makes no API calls and that one includes a paid rerun.
