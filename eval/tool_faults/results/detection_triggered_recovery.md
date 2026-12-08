@@ -94,9 +94,60 @@ Criteria (deviation = |detected − oracle| / mean of the two):
 
 ## Live rerun
 
-_Pending approval of spend._ The command is
-`phase2_recovery.py --interrupt-on-fault detected --strategies worker_recovery --out runs/phase2-tool-recovery-detected`
-(config hash `bef156426d514479`; the oracle sweep is `172f1893352cb222`).
+20 cells, `worker_recovery` only, config hash `bef156426d514479` (the oracle sweep is
+`172f1893352cb222`). 40 units, no harness or API errors, $0.1927 against a $0.3110 estimate.
+Per-cell numbers are in `detection_triggered_recovery.csv`.
+
+| Criterion | Tolerance | Result |
+|---|---|---|
+| Source stopped `interrupted / fault_injected`; stop points coincide | exact, per cell | **20/20** |
+| Grade bucket | exact, per cell | **20/20** — every cell correct under both triggers |
+| Workers executed / reused / resumed, recover calls | exact, per cell | **19/20** |
+| `tokens_recovery`, per cell | dev ≤ 75% | **17/20** |
+| `tokens_recovery`, per mode | mean dev ≤ 25% | **pass** — immediate 7.4%, timeout 12.1% |
+| `tokens_recovery`, direction | 6..14 of 20 untied | **pass** — detected higher in 7, lower in 13, no ties |
+
+| Mode | Cells | Correct o/d | Exact | Token cells | Mean `tokens_recovery` o/d | Mean dev |
+|---|---|---|---|---|---|---|
+| immediate | 10 | 10/10 | 10/10 | 8/10 | 21,421 / 23,014 | 7.4% |
+| timeout | 10 | 10/10 | 9/10 | 9/10 | 23,038 / 20,244 | 12.1% |
+
+**The trigger result is the first row.** The detected trigger fired in all 20 live sources, and
+in each one the oracle condition replayed over that source's own log first holds at the same
+point. Recovery then reached a correct answer in 20/20, as the oracle trigger did.
+
+**The one exact-match miss is Q224 timeout, 1 vs 3 workers reused.** The tolerance table above,
+written before this run, named Q224 as the single question where the oracle sweep disagreed with
+itself on that quantity, in the same direction and at the same magnitude (3 vs 1). It is Lead
+batch-size variance, not a trigger effect, and it was predicted rather than explained afterwards.
+
+**Three cells exceed the per-cell token bound:** Q94 immediate (99%), Q104 immediate (112%),
+Q104 timeout (76%). Per the pre-registration these are reported as misses, and the bound is not
+being moved after the fact.
+
+They are not trigger effects. `tokens_recovery` deviation splits almost entirely on whether the
+resumed worker happened to make the same number of model calls, which is not one of the exact
+criteria and is ordinary model nondeterminism inside a worker that both triggers resumed from the
+same checkpoint:
+
+| Resumed worker's model calls | Cells | Median token dev | Max |
+|---|---|---|---|
+| same under both triggers | 12 | 3% | 25% |
+| differ by one or two | 8 | 66% | 112% |
+
+All three bound violations are in the second group, and every cell in the first group passes
+comfortably. The recovery structure itself — which worker was resumed, from where, how many were
+reused, how many `recover()` calls — matched exactly in 19/20. The mode means pass, and the
+direction is if anything *negative* (detected cheaper in 13 of 20), so there is no systematic cost
+to detecting a fault rather than being told about it.
+
+**Seconds, reported without a tolerance, are not comparable.** Immediate-mode wall clock roughly
+doubled (source mean 12.2 s → 24.7 s, recovery 7.3 s → 16.6 s). Timeout mode is flat
+(189.2 s → 190.7 s) only because the 180 s worker timeout dominates. Two causes cannot be
+separated from this data: the detected trigger's non-incremental rescan (see Limits) and endpoint
+latency variance between the two sweep dates, which Tier 3 measured at a 39.8% median and 83.0%
+max between *identical* reps. The token counts, which the rescan cannot affect, show no
+corresponding increase, which is weak evidence against the rescan being the main term.
 
 ## Limits
 
@@ -121,5 +172,14 @@ _Pending approval of spend._ The command is
 uv run pytest tests/integration/test_detected_interrupt.py tests/test_phase2_detected_trigger.py
 uv run python eval/tool_faults/detected_trigger_check.py               # 20 oracle sources
 uv run python eval/tool_faults/detected_recovery_compare.py \
-    --csv eval/tool_faults/results/detection_triggered_recovery.csv   # after the live rerun
+    --csv eval/tool_faults/results/detection_triggered_recovery.csv   # recorded runs, no calls
+```
+
+The live rerun itself spends API budget. It is already recorded; rerunning the command skips
+every completed unit, so it costs nothing unless `runs/phase2-tool-recovery-detected` is removed:
+
+```bash
+uv run python eval/tool_faults/phase2_recovery.py --interrupt-on-fault detected \
+    --strategies worker_recovery --out runs/phase2-tool-recovery-detected \
+    --execute --max-spend 1
 ```

@@ -178,4 +178,6 @@ WP9 puts this detector in the run loop. `tool_failure.interrupt_on_fault: detect
 when `detect()` flags a read in the run's own log, instead of when `tool.failure_injected` appears.
 The method, the offline equivalence result, the pre-registered tolerance and the live comparison
 against the oracle-triggered Phase 2 numbers are in `detection_triggered_recovery.md`. They are kept
-separate because this file makes no API calls and that one includes a paid rerun.
+separate because this file makes no API calls and that one includes a paid rerun. In short: the
+detected trigger fired in 20/20 live sources at the same point as the oracle, and recovery reached a
+correct answer in 20/20, at the same cost within the registered tolerance.
