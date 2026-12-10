@@ -73,21 +73,25 @@ def ground_truth(events) -> list[dict]:
         p = inj["payload"]
         if p["agent"] != inj["agent_id"]:
             raise ValueError(f"Injection {inj['event_id']} payload agent differs from agent_id")
-        closed = {e["tool_call_id"] for e in events[:i] if e["event_type"] in OUTCOMES}
+        # Model-supplied call IDs can repeat across workers and later turns. Runtime
+        # outcomes point to the unique request event, so close that occurrence only.
+        closed = {parent for e in events[:i] if e["event_type"] in OUTCOMES
+                  for parent in e["parent_event_ids"]}
         open_requests = [
             e for e in events[:i]
             if e["event_type"] == "tool.request" and e["agent_id"] == p["agent"]
             and e["payload"]["name"] == "read_document"
             and e["payload"]["args"].get("document_id") == p["document_id"]
             and int(e["payload"]["args"].get("offset", 0)) == p["offset"]
-            and e["tool_call_id"] not in closed
+            and e["event_id"] not in closed
         ]
         if len(open_requests) != 1:
             raise ValueError(f"Injection {inj['event_id']}: {len(open_requests)} open matching requests")
         request = open_requests[0]
         outcome = next((e for e in events[i:] if e["event_type"] in OUTCOMES
                         and e["agent_id"] == p["agent"]
-                        and e["tool_call_id"] == request["tool_call_id"]), None)
+                        and e["tool_call_id"] == request["tool_call_id"]
+                        and request["event_id"] in e["parent_event_ids"]), None)
         rows.append({"injection": inj, "mode": p["mode"], "request": request, "outcome": outcome,
                      "parent_agrees": inj["parent_event_ids"][-1:] == [request["event_id"]]})
     return rows

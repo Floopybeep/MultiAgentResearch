@@ -534,7 +534,7 @@ async def sweep(cells, *, base, model, out, basis, corpus_dir, max_spend, force,
     for cell in cells:
         question_id, mode = cell["question_id"], cell["mode"]
         source, done = (None, {}) if force else cell_state(rows, question_id, mode)
-        if source is not None and len(done) == len(STRATEGIES):
+        if source is not None and STRATEGIES.keys() <= done.keys():
             summary["skipped"] += 1
             continue
         config = cell_config(base, mode, cell["document_id"], out, interrupt)

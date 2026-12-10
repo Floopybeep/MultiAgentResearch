@@ -191,9 +191,9 @@ async def test_injected_fault_is_flagged_on_its_own_outcome(tmp_path, mode, kind
 
 
 async def error_then_cancellation(tmp_path):
-    # Persistent timeout denial of doc1: the first read reaches the tool deadline (0.4 s),
-    # the second is still in flight when the worker deadline (0.6 s) cancels it.
-    return await run(tmp_path, worker_timeout_seconds=0.6,
+    # Leave two seconds for graph setup, durable logging and the second read's setup.
+    # The first read times out at 4 s; the worker cancels the second before 8 s.
+    return await run(tmp_path, call_timeout_seconds=4.0, worker_timeout_seconds=6.0,
                      tool_failure=denial("timeout", max_failures=None, persistent=True))
 
 

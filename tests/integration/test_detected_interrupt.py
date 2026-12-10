@@ -274,10 +274,9 @@ async def test_detected_trigger_works_with_injection_events_stripped(
 # D7: known disagreement 1. A worker whose only injected read is cancelled.
 @pytest.mark.asyncio
 async def test_cancelled_only_injected_read_does_not_trigger(tmp_path):
-    # Timeout denial of doc2, first read only. The injected read would stall 0.6 s, but
-    # the worker deadline (0.15 s) cancels it first, before the tool deadline (0.4 s)
-    # could turn it into a TimeoutError. tool.cancelled is the only trace.
-    settings = {"call_timeout_seconds": 0.4, "worker_timeout_seconds": 0.15}
+    # Allow graph setup, durable logging and healthy siblings to finish before the
+    # worker deadline, while keeping the denied read well below its tool deadline.
+    settings = {"call_timeout_seconds": 10.0, "worker_timeout_seconds": 3.0}
     fault = {"max_failures": 1, "persistent": False}
     oracle, _ = await attempt(tmp_path / "batch", denial("timeout", "batch", **fault),
                               **settings)
@@ -287,7 +286,7 @@ async def test_cancelled_only_injected_read_does_not_trigger(tmp_path):
     assert [f["event_type"] for f in detected["injected_faults"]] == ["tool.failure_injected"]
     assert [e["event_type"] for e in events
             if e["event_type"] in ("tool.error", "tool.cancelled")] == ["tool.cancelled"]
-    signals = detect(events, 0.4)
+    signals = detect(events, settings["call_timeout_seconds"])
     assert [(s.signal_class, s.flagged, s.agent_id) for s in signals] == [
         ("cancelled", False, FAULTED)]
     # The oracle stops; the detector, as WP8 specifies, leaves it unresolved.

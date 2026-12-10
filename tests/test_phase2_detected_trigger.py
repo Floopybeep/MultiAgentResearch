@@ -58,3 +58,27 @@ def test_detected_worker_recovery_only(tmp_path, mode):
     meta = json.loads((tmp_path / "out" / "meta.json").read_text())
     assert meta["strategies"] == ["worker_recovery"]
     assert meta["config"]["tool_failure"]["interrupt_on_fault"] == "detected"
+
+
+def test_resume_runs_a_different_strategy_and_reuses_the_source(tmp_path, capsys):
+    args = [*fixture(tmp_path, questions=("1",)), "--modes", "immediate",
+            "--interrupt-on-fault", "detected"]
+    model = ScriptedModel()
+    assert fixtures.execute([*args, "--strategies", "worker_recovery"], model) == 0
+    [source] = [r for r in fixtures.rows(tmp_path) if r["kind"] == "source"]
+
+    assert fixtures.execute([*args, "--strategies", "full_restart"], model) == 0
+    rows = fixtures.rows(tmp_path)
+    assert [r for r in rows if r["kind"] == "source"] == [source]
+    strategies = [r for r in rows if r["kind"] == "strategy"]
+    assert {r["strategy"] for r in strategies} == {"worker_recovery", "full_restart"}
+    assert all(r["source_id"] == source["source_id"] for r in strategies)
+    assert all(r["grade_bucket"] == "correct" for r in strategies)
+
+    # A subset of the completed strategies must still skip the cell without API work.
+    calls = dict(model.calls)
+    capsys.readouterr()
+    assert fixtures.execute([*args, "--strategies", "worker_recovery"], model) == 0
+    assert "1 cells already complete" in capsys.readouterr().out
+    assert dict(model.calls) == calls
+    assert fixtures.rows(tmp_path) == rows
