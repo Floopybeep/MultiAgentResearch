@@ -173,6 +173,7 @@ async def _run_attempt(
         injection_checks=runtime.injection_checks,
         integrity_checks=runtime.integrity_checks,
         injection_retries=runtime.injection_retries,
+        worker_recoveries=runtime.worker_recoveries,
         quarantined_documents=runtime.quarantined_documents,
         usage=runtime.usage.as_dict(),
         usage_by_role={k: v.as_dict() for k, v in runtime.usage_by_role.items()},

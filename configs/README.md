@@ -363,6 +363,34 @@ New fields default to disabled. Existing generation budgets still support both s
 existing tool budgets still count completion calls. PR14's manual strategies, replay
 cache paths and fault-disable option remain available.
 
+## Online worker recovery
+
+`worker_recovery` (off by default) recovers a worker that ends with status
+`budget_exhausted`, inside its delegation batch and before the Lead sees a result.
+
+- **Detection** uses only that observable status. Fault events and `injected_*` stop
+  reasons are never read. A run-wide `run_token_budget` stop is not recovered.
+- **Reassignment**: the assignment moves to a new logical worker slot,
+  `batchN-workerM-rK` (K = attempt), with its own thread, events and fault decision.
+  The delivered result keeps the original assignment ID, so the Lead sees one result.
+- `resume_from: last_checkpoint` forks the newest worker checkpoint that still has
+  the failing step pending, which is the state just before the failing model turn or
+  tool call. Conversation, completed tool outputs, read documents and spent
+  counters are kept, so the slot cannot spend more than one standard worker envelope
+  in total. A truncated response is discarded, but its turn and reported output tokens
+  remain charged. Nothing already completed is repeated. A natural limit therefore
+  stops again at once. `start` reruns the assignment from the beginning with a fresh
+  envelope, which is the worker-restart comparison.
+- `max_attempts` (1–3) bounds slots per assignment; each slot has its own
+  `worker_timeout_seconds`. Model calls still check `max_run_tokens`.
+- Fault persistence is a property of the fault: with `target_workers` set, slots are not
+  targeted (a transient fault). With an empty list, each slot draws independently. Set
+  `persistent: true` on a worker budget fault to make slots inherit their source's
+  decision.
+- Trace: `worker_recovery.started` / `worker_recovery.finished` events, the slot's own
+  model/tool events, and `worker_recoveries` in `run.json`. Not combinable with
+  `full_restart` or `selective_recovery`.
+
 ## Automatic prompt-injection gate
 
 The [method and tested attacks](../docs/injection-checkpoint-retry.md) document

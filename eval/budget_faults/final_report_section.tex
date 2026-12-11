@@ -1,0 +1,96 @@
+% Phase 2: online recovery of worker budget faults. Figures: results/figures/*.png.
+% Citation keys are defined in related_work.md (BibTeX block).
+
+\subsection{Online Recovery of Worker Budget Faults}
+\label{sec:budget-recovery}
+
+\paragraph{Problem.}
+Worker budget faults cap one worker's output tokens per call, tool calls or model turns.
+The worker then stops with status \texttt{budget\_exhausted}.
+Phase~1 showed that these faults rarely change the answer: the Lead absorbs them by
+re-delegating the article in a new batch. That absorption has a cost. A new worker re-reads
+the article, and the Lead spends an extra turn and an extra batch.
+The existing recovery strategies either use oracle fault labels and replay at
+attempt granularity (full restart; the batch replay of the teammates' selective recovery)
+or only diagnose (always-verify).
+
+\paragraph{Mechanism.}
+We add \emph{online worker recovery}. The trigger is the worker's own terminal status
+(\texttt{budget\_exhausted}, excluding the run-wide token limit). Fault events are never
+read, which a unit test enforces. Because the failure is typed, localization is exact and
+free. This contrasts with LLM-based attribution, which performs poorly~\cite{zhang2025which}.
+The assignment moves to a new logical worker slot (\texttt{batchN-workerM-rK}) inside the
+same parallel batch, before the batch barrier. The task is thereby separated from the
+worker identity, as in task-based systems~\cite{moritz2018ray}, and the Lead receives a single
+result. With \emph{checkpoint resume}, the slot forks the newest LangGraph checkpoint of
+the failed worker that still has the failing step pending. That is the state just before the
+truncated model turn or the blocked tool call, and it keeps the conversation, completed tool
+outputs and spent counters. Following lineage-based recomputation~\cite{zaharia2012rdd},
+only the failed step and the work after it are recomputed. Because counters are kept, a
+resumed slot never exceeds one standard worker budget.
+Workers exchange no messages before the barrier, so a per-worker checkpoint is a
+consistent cut~\cite{elnozahy2002survey} and no downstream result needs invalidation.
+\emph{Worker restart} (the same slot, started from scratch) is the comparison point.
+Fault persistence is a property of the fault: a slot draws its own fault decision unless
+the fault is marked persistent. Recovery is bounded by \texttt{max\_attempts}.
+
+\paragraph{Setup.}
+We used the shared 10 FRAMES questions, \texttt{api-glm-5.3-flash} for all roles, temperature~0,
+and the baseline limits of 5 worker turns, 15 tool calls and 6 batches. Faults: tool-call budget~1,
+generation budget~128 tokens per call and turn budget~1 on \texttt{batch1-worker1}; tool-call
+budget~1 on every batch-1 worker; a persistent variant; and a one-batch Lead budget.
+Strategies: no recovery, oracle full restart, oracle selective batch replay, online worker
+restart and online checkpoint resume. This gives 26 conditions and 260 sequential runs, costing
+an estimated \$2.89. Development used two separate pilot questions.
+
+\paragraph{Results.}
+All 260 runs were graded correct (10/10 per condition, Wilson 95\% CI 0.72--1.00), so
+success does not separate the strategies, and we make no accuracy claim.
+Costs differ substantially (Table~\ref{tab:budget}). Paired by question with bootstrap
+95\% CIs, checkpoint resume reduced solve tokens against no recovery by
+45.7\% (tool), 24.3\% (generation), 41.4\% (turn) and 34.1\% (all of batch 1).
+Against oracle full restart the reductions were 26.5--52.6\%, and in every comparison the CI excludes zero.
+Against worker restart the reductions were 29.8\% and 37.4\% for the tool faults, where the resumed
+slot executes the blocked call without a new model call. For generation and turn faults
+the difference was not significant: the failure falls on the second turn, and re-issuing
+it re-processes the full page as input.
+Against the oracle selective replay, checkpoint resume was cheaper for the tool faults
+(26.0\%, 39.0\%) and not significantly different for the others.
+With checkpoint resume, every fault's token cost was statistically indistinguishable from
+clean execution. It made no re-delegations and no repeated document reads, while full
+restart discarded 1.3--1.5 healthy worker results per question.
+Online detection matched the oracle labels on the shared questions (138/138 triggers;
+precision and recall 1.00). On harder pilot questions, natural turn-limit stops lowered
+precision to 0.53. Those triggers cost a median of 47\,ms under checkpoint resume, because the
+kept budget stops them at once. Under a persistent fault, recovery failed in all 10 cases
+with no model calls and fell back to Lead re-delegation.
+
+\paragraph{Negative result.}
+When the Lead could not re-delegate (one batch), no recovery still answered 10/10 from the
+healthy sibling's evidence, and it was cheaper than either recovery strategy (by 15--19k tokens).
+On these questions the lost article was not needed, so recovering it was pure cost.
+A success benefit should appear only on questions whose answer needs every article.
+
+\paragraph{Limitations.}
+There were ten questions and one repetition each, on an endpoint that is not deterministic at
+temperature~0. Latency is confounded by endpoint load over time. Worker restart receives a fresh
+budget and is not resource-matched. Checkpoint resume and online recovery in general are not new
+mechanisms~\cite{zhuang2026agentrewind,sureshbabu2026selfhealing}. Our contribution is their
+non-oracle, in-batch use in a Lead/worker research system and a controlled, cost-accounted comparison.
+
+\begin{table}[t]
+\centering\small
+\caption{Mean solve tokens relative to clean (56.4k), shared 10 questions, all 10/10 correct.}
+\label{tab:budget}
+\begin{tabular}{lrrrrr}
+\toprule
+Fault & None & Restart$^\dagger$ & Selective$^\dagger$ & Worker restart & Ckpt resume \\
+\midrule
+Tool-call budget         & +30.0k & +42.8k & +7.1k  & +10.5k & $-$9.4k \\
+Generation budget        & +28.9k & +31.5k & +8.6k  & +13.4k & +8.2k \\
+Turn budget              & +33.0k & +37.3k & +0.3k  & +4.2k  & $-$4.0k \\
+Tool-call, all batch 1   & +15.1k & +26.2k & +20.9k & +18.9k & $-$9.3k \\
+\bottomrule
+\end{tabular}\\[2pt]
+{\footnotesize $^\dagger$Oracle-triggered. Checkpoint resume vs clean is not significant for any fault.}
+\end{table}

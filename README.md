@@ -476,3 +476,14 @@ from the existing corpus, selected using a per-invocation TF-IDF index. It retai
 oracle documents and canonical corpus IDs, excludes duplicate distractors, and shuffles
 the catalog deterministically. This is a controlled distractor experiment using oracle
 neighbors, not question-based RAG. No gold answer enters the index or agent context.
+
+
+### Online worker recovery (budget faults)
+
+`worker_recovery.enabled` (off by default) recovers a worker that ends `budget_exhausted`
+inside its batch, before the Lead sees the result. Detection reads only that status,
+never fault events. The assignment moves to a new slot `batchN-workerM-rK`, which by
+default resumes from the worker's last checkpoint before the failing step and keeps its
+completed calls and spent budget. `resume_from: start` reruns the assignment instead. See
+[configs/README.md](configs/README.md#online-worker-recovery) and
+[eval/budget_faults/](eval/budget_faults/README.md) for the evaluation.

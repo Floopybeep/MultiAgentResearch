@@ -482,7 +482,7 @@ function buildStages(events){
    if(e.payload?.error)lane(batchStage(String(e.batch_id)),'lead delegation').push({event:e});
    continue;
   }
-  const match=e.agent_id.match(/^batch(\d+)-worker\d+$/);let s,id=e.agent_id;
+  const match=e.agent_id.match(/^batch(\d+)-worker\d+(?:-r\d+)?$/);let s,id=e.agent_id;
   if(match)s=batchStage(match[1]);
   else{
    if(!active||active.id!==id){active={id,stage:stage(id==='lead'?'Lead researcher':id==='citation'?'Citation agent':id==='judge'?'Answer grading':'Run lifecycle')}}
@@ -518,7 +518,7 @@ function renderFlow(data){
    }
    const lanes=el('div','lanes'), columns=[];
    for(const [id,entries] of s.lanes){
-    const roleClass=/^batch\d+-worker\d+$/.test(id)?' role-worker':id==='citation'?' role-citation':id==='judge'?' role-judge':'';
+    const roleClass=/^batch\d+-worker\d+(?:-r\d+)?$/.test(id)?' role-worker':id==='citation'?' role-citation':id==='judge'?' role-judge':'';
     const l=el('div','lane'+roleClass);l.append(el('div','lane-heading',id));
     for(const entry of entries)l.append(renderCard(entry));
     lanes.append(l);columns.push(l);

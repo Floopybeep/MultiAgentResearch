@@ -183,11 +183,14 @@ def sweep_settings(config: RunConfig) -> dict:
     # Inert schema additions must not invalidate saved sweeps from older versions.
     defaults = RunConfig().model_dump(mode="json")
     for key in ("selective_recovery", "distractors", "document_truncation", "document_misrouting",
-                "injection_detection", "integrity_detection"):
+                "injection_detection", "integrity_detection", "worker_recovery"):
         if body[key] == defaults[key]:
             body.pop(key)
     if body["worker_budget_faults"]["turn_budget"] == defaults["worker_budget_faults"]["turn_budget"]:
         body["worker_budget_faults"].pop("turn_budget")
+    for fault in body["worker_budget_faults"].values():
+        if not fault["persistent"]:
+            fault.pop("persistent")
     return body
 
 

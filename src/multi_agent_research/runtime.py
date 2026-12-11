@@ -64,6 +64,7 @@ class Runtime:
         self.injection_checks: dict[str, dict] = {}
         self.integrity_checks: dict[str, dict] = {}
         self.injection_retries: dict[str, dict] = {}
+        self.worker_recoveries: dict[str, list[dict]] = {}
         self.quarantined_documents: dict[str, str] = {}
         self.injection_locks: dict[str, asyncio.Lock] = {}
         self.run_id = uuid4().hex
@@ -269,6 +270,7 @@ class Runtime:
             "injection_checks": self.injection_checks,
             "integrity_checks": self.integrity_checks,
             "injection_retries": self.injection_retries,
+            "worker_recoveries": self.worker_recoveries,
             "quarantined_documents": self.quarantined_documents,
             "managed_faults": self.faults.snapshot_state(),
             "replay_cache_batch": self.replay_cache_batch,
@@ -291,6 +293,7 @@ class Runtime:
         self.injection_checks = snapshot.get("injection_checks", {})
         self.integrity_checks = snapshot.get("integrity_checks", {})
         self.injection_retries = snapshot.get("injection_retries", {})
+        self.worker_recoveries = snapshot.get("worker_recoveries", {})
         self.quarantined_documents = snapshot.get("quarantined_documents", {})
         self.replay_cache_batch = snapshot.get("replay_cache_batch")
         failure = snapshot["tool_failures"]
